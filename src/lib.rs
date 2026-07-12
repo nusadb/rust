@@ -1,0 +1,85 @@
+//! # turbo — native Rust driver + ORM for NusaDB
+//!
+//! `turbo` speaks the [Nusa Wire Protocol](../../../docs/wire-protocol.md) (`PROTOCOL_VERSION 1.1`)
+//! directly over TCP — no engine linkage, no C bindings, no async runtime. It is built for three
+//! things: **fast** (buffered framing, native value decoding, pooled connections), **stable**
+//! (no panics in the library path, bounds-checked decoding, constant-time SCRAM verification), and
+//! **complete** — because a driver is a SQL-text transport, it supports *every* query the server
+//! accepts: any DDL/DML/SELECT, joins, CTEs, window functions, subqueries, set-ops, transactions,
+//! stored procedures, and all 16 value types are decoded to native Rust.
+//!
+//! ## Quick start
+//!
+//! ```no_run
+//! use turbo::{Connection, Value};
+//!
+//! let mut conn = Connection::connect("nusadb://nusa-root@127.0.0.1:5678/nusadb")?;
+//! conn.execute("CREATE TABLE t (id INT NOT NULL, name TEXT, PRIMARY KEY (id))")?;
+//! conn.query_params("INSERT INTO t VALUES ($1, $2)", &[&1_i64, &"alice"])?;
+//!
+//! let result = conn.query("SELECT id, name FROM t ORDER BY id")?;
+//! for row in &result.rows {
+//!     let id: i64 = row.get(0)?;
+//!     let name: String = row.get(1)?;
+//!     println!("{id} {name}");
+//! }
+//! # Ok::<(), turbo::Error>(())
+//! ```
+//!
+//! ## Transactions, pooling, ORM
+//!
+//! ```no_run
+//! use turbo::{Pool, Config};
+//! use turbo::orm::{Select, Insert};
+//!
+//! let pool = Pool::new(Config::from_url("nusadb://nusa-root@127.0.0.1:5678/nusadb")?, 8)?;
+//! let mut conn = pool.get()?;
+//!
+//! conn.transaction(|tx| {
+//!     Insert::into("t").set("id", 2_i64).set("name", "bob").run(tx)?;
+//!     Ok(())
+//! })?;
+//!
+//! let rows = Select::from("t").filter("id", 2_i64).limit(1).fetch(&mut conn)?;
+//! # Ok::<(), turbo::Error>(())
+//! ```
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+#![warn(clippy::all)]
+
+mod connection;
+mod error;
+mod pool;
+mod protocol;
+mod scram;
+mod tls;
+mod transport;
+mod value;
+
+/// Query-builder ORM (`Select`/`Insert`/`Update`/`Delete`, [`orm::FromRow`]).
+pub mod orm;
+
+/// Async API on the Tokio runtime (feature `async`): [`aio::AsyncConnection`] and [`aio::AsyncPool`].
+#[cfg(feature = "async")]
+pub mod aio;
+
+#[cfg(feature = "async")]
+pub use aio::{AsyncConnection, AsyncPool, AsyncPooled};
+
+pub use connection::{CancelHandle, Config, Connection, Notification, Prepared, QueryResult, Row};
+pub use error::{Error, Result};
+pub use orm::{Delete, FromRow, Insert, Select, Update};
+pub use pool::{Pool, PooledConnection};
+pub use protocol::TypeTag;
+pub use tls::TlsConfig;
+pub use value::{FromSql, ToSql, Value};
+
+/// Open a connection from a `nusadb://[user[:password]@]host[:port]/database` URL.
+///
+/// # Errors
+/// Returns [`Error::Config`] on a malformed URL, [`Error::Io`] on a connect failure, and
+/// [`Error::Auth`] / [`Error::Server`] if the handshake is rejected.
+pub fn connect(url: &str) -> Result<Connection> {
+    Connection::connect(url)
+}
