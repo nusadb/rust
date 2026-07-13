@@ -66,7 +66,7 @@ impl Pool {
                             cvar.notify_one();
                         }
                         return Err(e);
-                    },
+                    }
                 };
                 return Ok(PooledConnection {
                     conn: Some(conn),

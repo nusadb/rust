@@ -256,7 +256,7 @@ impl Connection {
                     .first()
                     .ok_or_else(|| Error::Config("could not resolve host".to_owned()))?;
                 TcpStream::connect_timeout(addr, timeout)?
-            },
+            }
             None => TcpStream::connect((config.host.as_str(), config.port))?,
         };
         tcp.set_nodelay(true).ok();
@@ -312,20 +312,20 @@ impl Connection {
             backend::AUTH => {
                 let mut r = Reader::new(&frame.payload);
                 match r.u32()? {
-                    auth::OK => {},
+                    auth::OK => {}
                     auth::SASL => self.scram(config)?,
                     other => {
                         return Err(Error::Protocol(format!("unexpected auth sub-code {other}")))
-                    },
+                    }
                 }
-            },
+            }
             backend::ERROR => return Err(decode_error(&frame.payload)),
             other => {
                 return Err(Error::Protocol(format!(
                     "unexpected message {:?} during auth",
                     other as char
                 )))
-            },
+            }
         }
 
         // Post-auth: BackendKeyData (K) and any ParameterStatus (S) frames, then ReadyForQuery (Z).
@@ -336,9 +336,9 @@ impl Connection {
                     let mut r = Reader::new(&frame.payload);
                     self.backend_pid = r.u32()?;
                     self.backend_secret = r.u32()?;
-                },
+                }
                 // Runtime parameters announced at startup carry nothing the driver needs.
-                backend::PARAMETER_STATUS => {},
+                backend::PARAMETER_STATUS => {}
                 backend::READY => return Ok(()),
                 backend::ERROR => return Err(decode_error(&frame.payload)),
                 other => {
@@ -346,7 +346,7 @@ impl Connection {
                         "unexpected message {:?} after auth",
                         other as char
                     )))
-                },
+                }
             }
         }
     }
@@ -494,7 +494,7 @@ impl Connection {
                     );
                     self.drain_to_ready();
                     return Err(Error::Io(e));
-                },
+                }
             }
         }
         self.send(&Writer::new().frame(frontend::COPY_DONE))?;
@@ -516,13 +516,13 @@ impl Connection {
                     let err = decode_error(&frame.payload);
                     self.drain_to_ready();
                     return Err(err);
-                },
+                }
                 other => {
                     return Err(Error::Protocol(format!(
                         "unexpected message {:?} during COPY TO STDOUT",
                         other as char
                     )))
-                },
+                }
             }
         }
         self.finish_copy()
@@ -541,13 +541,13 @@ impl Connection {
                     return Err(err.unwrap_or_else(|| {
                         Error::Protocol("COPY: server did not start the copy".to_owned())
                     }))
-                },
+                }
                 other => {
                     return Err(Error::Protocol(format!(
                         "unexpected message {:?} starting COPY",
                         other as char
                     )))
-                },
+                }
             }
         }
     }
@@ -561,20 +561,20 @@ impl Connection {
             let frame = self.recv()?;
             match frame.kind {
                 backend::COMMAND_COMPLETE => tag = Reader::new(&frame.payload).str()?,
-                backend::COPY_DONE => {},
+                backend::COPY_DONE => {}
                 backend::ERROR => err = Some(decode_error(&frame.payload)),
                 backend::READY => {
                     if let Some(e) = err {
                         return Err(e);
                     }
                     return Ok(copy_count(&tag));
-                },
+                }
                 other => {
                     return Err(Error::Protocol(format!(
                         "unexpected message {:?} finishing COPY",
                         other as char
                     )))
-                },
+                }
             }
         }
     }
@@ -671,7 +671,7 @@ impl Connection {
         match result {
             Ok(frame) if frame.kind == backend::NOTIFICATION_RESPONSE => {
                 Ok(Some(decode_notification(&frame)?))
-            },
+            }
             Ok(frame) => Err(Error::Protocol(format!(
                 "unexpected message {:?} while polling for notifications",
                 frame.kind as char
@@ -683,7 +683,7 @@ impl Connection {
                 ) =>
             {
                 Ok(None)
-            },
+            }
             Err(e) => Err(e),
         }
     }
@@ -699,11 +699,11 @@ impl Connection {
             Ok(value) => {
                 self.commit()?;
                 Ok(value)
-            },
+            }
             Err(e) => {
                 let _ = self.rollback();
                 Err(e)
-            },
+            }
         }
     }
 
@@ -772,7 +772,7 @@ impl ResultAccumulator {
                     self.types.push(TypeTag::Unknown);
                 }
                 self.col_arc = Arc::new(self.columns.clone());
-            },
+            }
             backend::ROW_DESCRIPTION_TYPED => {
                 let mut r = Reader::new(&frame.payload);
                 let n = r.u16()? as usize;
@@ -783,7 +783,7 @@ impl ResultAccumulator {
                     self.types.push(TypeTag::from_byte(r.u8()?));
                 }
                 self.col_arc = Arc::new(self.columns.clone());
-            },
+            }
             backend::DATA_ROW => {
                 let mut r = Reader::new(&frame.payload);
                 let fields = r.fields()?;
@@ -796,14 +796,14 @@ impl ResultAccumulator {
                     columns: Arc::clone(&self.col_arc),
                     values,
                 });
-            },
+            }
             backend::COMMAND_COMPLETE => {
                 let mut r = Reader::new(&frame.payload);
                 self.tag = r.str()?;
-            },
+            }
             backend::ERROR => {
                 self.error = Some(decode_error(&frame.payload));
-            },
+            }
             backend::READY => {
                 if let Some(e) = self.error.take() {
                     return Err(e);
@@ -814,20 +814,20 @@ impl ResultAccumulator {
                     rows: std::mem::take(&mut self.rows),
                     tag: std::mem::take(&mut self.tag),
                 }));
-            },
+            }
             // Extended-query control replies: acknowledged, no state to add.
             backend::PARSE_COMPLETE
             | backend::BIND_COMPLETE
             | backend::CLOSE_COMPLETE
             | backend::PARAMETER_DESCRIPTION
             | backend::NO_DATA
-            | backend::PORTAL_SUSPENDED => {},
+            | backend::PORTAL_SUSPENDED => {}
             other => {
                 return Err(Error::Protocol(format!(
                     "unexpected message {:?} in result stream",
                     other as char
                 )))
-            },
+            }
         }
         Ok(None)
     }

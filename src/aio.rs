@@ -184,20 +184,20 @@ impl AsyncConnection {
             backend::AUTH => {
                 let mut r = Reader::new(&frame.payload);
                 match r.u32()? {
-                    auth::OK => {},
+                    auth::OK => {}
                     auth::SASL => self.scram(config).await?,
                     other => {
                         return Err(Error::Protocol(format!("unexpected auth sub-code {other}")))
-                    },
+                    }
                 }
-            },
+            }
             backend::ERROR => return Err(decode_error(&frame.payload)),
             other => {
                 return Err(Error::Protocol(format!(
                     "unexpected message {:?} during auth",
                     other as char
                 )))
-            },
+            }
         }
 
         loop {
@@ -207,9 +207,9 @@ impl AsyncConnection {
                     let mut r = Reader::new(&frame.payload);
                     self.backend_pid = r.u32()?;
                     self.backend_secret = r.u32()?;
-                },
+                }
                 // Runtime parameters announced at startup carry nothing the driver needs.
-                backend::PARAMETER_STATUS => {},
+                backend::PARAMETER_STATUS => {}
                 backend::READY => return Ok(()),
                 backend::ERROR => return Err(decode_error(&frame.payload)),
                 other => {
@@ -217,7 +217,7 @@ impl AsyncConnection {
                         "unexpected message {:?} after auth",
                         other as char
                     )))
-                },
+                }
             }
         }
     }
@@ -441,7 +441,7 @@ impl AsyncConnection {
                 Ok(n) => {
                     self.send(&Writer::new().raw(&buf[..n]).frame(frontend::COPY_DATA))
                         .await?;
-                },
+                }
                 Err(e) => {
                     let _ = self
                         .send(
@@ -452,7 +452,7 @@ impl AsyncConnection {
                         .await;
                     self.drain_to_ready().await;
                     return Err(Error::Io(e));
-                },
+                }
             }
         }
         self.send(&Writer::new().frame(frontend::COPY_DONE)).await?;
@@ -479,13 +479,13 @@ impl AsyncConnection {
                     let err = decode_error(&frame.payload);
                     self.drain_to_ready().await;
                     return Err(err);
-                },
+                }
                 other => {
                     return Err(Error::Protocol(format!(
                         "unexpected message {:?} during COPY TO STDOUT",
                         other as char
                     )))
-                },
+                }
             }
         }
         self.finish_copy().await
@@ -504,13 +504,13 @@ impl AsyncConnection {
                     return Err(err.unwrap_or_else(|| {
                         Error::Protocol("COPY: server did not start the copy".to_owned())
                     }))
-                },
+                }
                 other => {
                     return Err(Error::Protocol(format!(
                         "unexpected message {:?} starting COPY",
                         other as char
                     )))
-                },
+                }
             }
         }
     }
@@ -523,20 +523,20 @@ impl AsyncConnection {
             let frame = self.recv().await?;
             match frame.kind {
                 backend::COMMAND_COMPLETE => tag = Reader::new(&frame.payload).str()?,
-                backend::COPY_DONE => {},
+                backend::COPY_DONE => {}
                 backend::ERROR => err = Some(decode_error(&frame.payload)),
                 backend::READY => {
                     if let Some(e) = err {
                         return Err(e);
                     }
                     return Ok(copy_count(&tag));
-                },
+                }
                 other => {
                     return Err(Error::Protocol(format!(
                         "unexpected message {:?} finishing COPY",
                         other as char
                     )))
-                },
+                }
             }
         }
     }

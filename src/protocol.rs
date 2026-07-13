@@ -277,12 +277,12 @@ impl Writer {
             match v {
                 None => {
                     self.u8(0);
-                },
+                }
                 Some(bytes) => {
                     self.u8(1);
                     self.u32(bytes.len() as u32);
                     self.buf.extend_from_slice(bytes);
-                },
+                }
             }
         }
         self

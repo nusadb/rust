@@ -120,15 +120,15 @@ fn parse_server_first(message: &str) -> Result<(String, Vec<u8>, u32)> {
                         B64.decode(value)
                             .map_err(|_| Error::Auth("bad salt in server-first".to_owned()))?,
                     );
-                },
+                }
                 "i" => {
                     iters = Some(
                         value
                             .parse::<u32>()
                             .map_err(|_| Error::Auth("bad iteration count".to_owned()))?,
                     );
-                },
-                _ => {},
+                }
+                _ => {}
             }
         }
     }
