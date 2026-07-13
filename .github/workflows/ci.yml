@@ -42,8 +42,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # rust-version = "1.75" in Cargo.toml; verify the crate really still builds on it.
-        toolchain: ['1.75', 'stable']
+        # rust-version = "1.85" in Cargo.toml; verify the crate really still builds on it.
+        toolchain: ['1.85', 'stable']
     steps:
       - uses: actions/checkout@v4
 

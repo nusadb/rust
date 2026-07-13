@@ -10,7 +10,9 @@
 name = "nusadb"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+# 1.85 is the floor the dependency tree imposes: rustls pulls in `zeroize` 1.9, which is an
+# edition-2024 crate and so needs a 1.85+ toolchain to even parse.
+rust-version = "1.85"
 description = "Fast, stable native Rust driver and ORM for NusaDB (Nusa Wire Protocol 1.1)."
 license = "Apache-2.0"
 repository = "https://github.com/nusadb/rust"
