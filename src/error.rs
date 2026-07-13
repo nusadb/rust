@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-/// A `turbo` driver error.
+/// A `nusadb` driver error.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {

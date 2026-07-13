@@ -1,19 +1,20 @@
-# turbo — native Rust driver + ORM for NusaDB (Nusa Wire Protocol 1.1).
+# nusadb — native Rust driver + ORM for NusaDB (Nusa Wire Protocol 1.1).
 #
 # Standalone crate: it speaks the wire protocol over TCP and never links the engine, so it can be
 # published independently and built without the engine workspace. The empty `[workspace]` table below
 # detaches it from the parent NusaDB workspace (whose `members` are the `crates/*` engine crates), so
-# `cargo` inside this directory treats `turbo` as its own root rather than erroring about membership.
+# `cargo` inside this directory treats `nusadb` as its own root rather than erroring about membership.
 [workspace]
 
 [package]
-name = "turbo"
+name = "nusadb"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 description = "Fast, stable native Rust driver and ORM for NusaDB (Nusa Wire Protocol 1.1)."
 license = "Apache-2.0"
-repository = "https://github.com/rafi-latip/NusaDB"
+repository = "https://github.com/nusadb/rust"
+readme = "README.md"
 keywords = ["nusadb", "database", "sql", "driver", "orm"]
 categories = ["database"]
 
@@ -49,7 +50,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [lib]
-name = "turbo"
+name = "nusadb"
 path = "src/lib.rs"
 
 [profile.release]
