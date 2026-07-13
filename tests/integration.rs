@@ -1,4 +1,4 @@
-//! Integration tests for the `turbo` driver against a real `nusadb-server`.
+//! Integration tests for the `nusadb` driver against a real `nusadb-server`.
 //!
 //! Boots the compiled `nusadb-server` binary (run `cargo build -p nusadb-server` first) on an
 //! ephemeral port with a temporary data dir, then exercises the driver end-to-end. If the binary is
@@ -12,8 +12,8 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use turbo::orm::{Delete, Insert, Select, Update};
-use turbo::{Config, Connection, Pool, TypeTag, Value};
+use nusadb::orm::{Delete, Insert, Select, Update};
+use nusadb::{Config, Connection, Pool, TypeTag, Value};
 
 static UNIQ: AtomicU32 = AtomicU32::new(0);
 
@@ -197,7 +197,7 @@ fn end_to_end() {
         1
     );
 
-    let rolled: turbo::Result<()> = conn.transaction(|tx| {
+    let rolled: nusadb::Result<()> = conn.transaction(|tx| {
         tx.query_params(
             "INSERT INTO t VALUES ($1, $2, $3)",
             &[&11_i64, &"ghost", &false],
@@ -254,7 +254,7 @@ fn end_to_end() {
 
     // --- server error surfaces and the connection survives ---
     let err = conn.query("SELECT * FROM no_such_table");
-    assert!(matches!(err, Err(turbo::Error::Server { .. })));
+    assert!(matches!(err, Err(nusadb::Error::Server { .. })));
     assert_eq!(conn.query("SELECT 1").unwrap().rows.len(), 1);
 
     // --- advanced query shapes all transport + decode (driver is SQL-text) ---
@@ -353,7 +353,7 @@ fn end_to_end() {
     assert_eq!(Select::from("t").avg("id", &mut conn).unwrap(), Some(4.0));
 
     // --- ORM WHERE operators (t = {1:alice/true, 2:bob/false, 3:NULL/true, 10:dave/true}) ---
-    let rows = |s: turbo::orm::Select, c: &mut Connection| s.fetch(c).unwrap().rows.len();
+    let rows = |s: nusadb::orm::Select, c: &mut Connection| s.fetch(c).unwrap().rows.len();
     assert_eq!(
         rows(Select::from("t").gt("id", 2_i64), &mut conn),
         2,

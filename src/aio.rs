@@ -287,7 +287,7 @@ impl AsyncConnection {
     /// Prepare a statement for repeated execution. Reuse it with [`Self::query_prepared`].
     pub async fn prepare(&mut self, sql: &str) -> Result<Prepared> {
         self.stmt_counter += 1;
-        let name = format!("turbo_stmt_{}", self.stmt_counter);
+        let name = format!("nusadb_stmt_{}", self.stmt_counter);
         let mut batch = Writer::new()
             .str(&name)
             .str(sql)
@@ -446,7 +446,7 @@ impl AsyncConnection {
                     let _ = self
                         .send(
                             &Writer::new()
-                                .str("turbo: client read error during COPY")
+                                .str("nusadb: client read error during COPY")
                                 .frame(frontend::COPY_FAIL),
                         )
                         .await;

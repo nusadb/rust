@@ -1,6 +1,6 @@
-//! # turbo — native Rust driver + ORM for NusaDB
+//! # nusadb — native Rust driver + ORM for NusaDB
 //!
-//! `turbo` speaks the [Nusa Wire Protocol](../../../docs/wire-protocol.md) (`PROTOCOL_VERSION 1.1`)
+//! `nusadb` speaks the [Nusa Wire Protocol](../../../docs/wire-protocol.md) (`PROTOCOL_VERSION 1.1`)
 //! directly over TCP — no engine linkage, no C bindings, no async runtime. It is built for three
 //! things: **fast** (buffered framing, native value decoding, pooled connections), **stable**
 //! (no panics in the library path, bounds-checked decoding, constant-time SCRAM verification), and
@@ -11,7 +11,7 @@
 //! ## Quick start
 //!
 //! ```no_run
-//! use turbo::{Connection, Value};
+//! use nusadb::{Connection, Value};
 //!
 //! let mut conn = Connection::connect("nusadb://nusa-root@127.0.0.1:5678/nusadb")?;
 //! conn.execute("CREATE TABLE t (id INT NOT NULL, name TEXT, PRIMARY KEY (id))")?;
@@ -23,14 +23,14 @@
 //!     let name: String = row.get(1)?;
 //!     println!("{id} {name}");
 //! }
-//! # Ok::<(), turbo::Error>(())
+//! # Ok::<(), nusadb::Error>(())
 //! ```
 //!
 //! ## Transactions, pooling, ORM
 //!
 //! ```no_run
-//! use turbo::{Pool, Config};
-//! use turbo::orm::{Select, Insert};
+//! use nusadb::{Pool, Config};
+//! use nusadb::orm::{Select, Insert};
 //!
 //! let pool = Pool::new(Config::from_url("nusadb://nusa-root@127.0.0.1:5678/nusadb")?, 8)?;
 //! let mut conn = pool.get()?;
@@ -41,7 +41,7 @@
 //! })?;
 //!
 //! let rows = Select::from("t").filter("id", 2_i64).limit(1).fetch(&mut conn)?;
-//! # Ok::<(), turbo::Error>(())
+//! # Ok::<(), nusadb::Error>(())
 //! ```
 
 #![forbid(unsafe_code)]

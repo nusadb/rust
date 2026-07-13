@@ -1,6 +1,6 @@
-# turbo — native Rust driver + ORM for NusaDB
+# nusadb — native Rust driver + ORM for NusaDB
 
-`turbo` is a fast, stable, dependency-light Rust client for NusaDB. It speaks the
+`nusadb` is a fast, stable, dependency-light Rust client for NusaDB. It speaks the
 [Nusa Wire Protocol](../../docs/wire-protocol.md) (`PROTOCOL_VERSION 1.1`) directly over TCP — it
 does **not** link the engine, use C bindings, or pull in an async runtime.
 
@@ -18,10 +18,10 @@ does **not** link the engine, use C bindings, or pull in an async runtime.
 
 ```toml
 [dependencies]
-turbo = { path = "drivers/rust" }                       # sync, plaintext (default)
-# turbo = { path = "drivers/rust", features = ["tls"] }        # + sync TLS
-# turbo = { path = "drivers/rust", features = ["async"] }      # + Tokio async API
-# turbo = { path = "drivers/rust", features = ["async-tls"] }  # + async over TLS
+nusadb = "0.1"                                            # sync, plaintext (default)
+# nusadb = { version = "0.1", features = ["tls"] }        # + sync TLS
+# nusadb = { version = "0.1", features = ["async"] }      # + Tokio async API
+# nusadb = { version = "0.1", features = ["async-tls"] }  # + async over TLS
 ```
 
 ### Features
@@ -36,7 +36,7 @@ turbo = { path = "drivers/rust" }                       # sync, plaintext (defau
 ## Quick start
 
 ```rust
-use turbo::Connection;
+use nusadb::Connection;
 
 let mut conn = Connection::connect("nusadb://nusa-root@127.0.0.1:5678/nusadb")?;
 
@@ -49,7 +49,7 @@ for row in &result.rows {
     let name: String = row.get_by_name("name")?;
     println!("{id}: {name}");
 }
-# Ok::<(), turbo::Error>(())
+# Ok::<(), nusadb::Error>(())
 ```
 
 ## Parameters & types
@@ -121,7 +121,7 @@ conn.unlisten("orders")?;
 ## Connection pool
 
 ```rust
-use turbo::{Pool, Config};
+use nusadb::{Pool, Config};
 
 let pool = Pool::new(Config::from_url("nusadb://nusa-root@127.0.0.1:5678/nusadb")?, 16)?;
 let mut conn = pool.get()?;            // blocks if the pool is saturated
@@ -137,8 +137,8 @@ A thin, native builder (double-quoted identifiers, `$n` params, constant `LIMIT`
 and aggregate terminals. Drop to raw SQL any time.
 
 ```rust
-use turbo::orm::{Select, Insert, Update, Delete, FromRow};
-use turbo::{Row, Result};
+use nusadb::orm::{Select, Insert, Update, Delete, FromRow};
+use nusadb::{Row, Result};
 
 Insert::into("users").set("id", 3_i64).set("name", "carol").run(&mut conn)?;
 
@@ -195,7 +195,7 @@ immediately, then handshakes inside the encrypted stream. Use the `nusadbs://` s
 `Config::tls`:
 
 ```rust
-use turbo::{Config, Connection, TlsConfig};
+use nusadb::{Config, Connection, TlsConfig};
 
 // Public roots (Mozilla/webpki):
 let mut conn = Connection::connect("nusadbs://app@db.example.com:5678/nusadb")?;
@@ -207,7 +207,7 @@ let mut conn = Connection::connect_config(&cfg)?;
 
 // Dev only — skip verification (never in production):
 cfg.tls = Some(TlsConfig::danger_insecure());
-# Ok::<(), turbo::Error>(())
+# Ok::<(), nusadb::Error>(())
 ```
 
 ## Async (feature `async`)
@@ -215,8 +215,8 @@ cfg.tls = Some(TlsConfig::danger_insecure());
 `AsyncConnection` / `AsyncPool` mirror the sync API on Tokio (add `async-tls` for TLS):
 
 ```rust
-# async fn demo() -> turbo::Result<()> {
-use turbo::{AsyncConnection, AsyncPool, Config};
+# async fn demo() -> nusadb::Result<()> {
+use nusadb::{AsyncConnection, AsyncPool, Config};
 
 let mut conn = AsyncConnection::connect("nusadb://nusa-root@127.0.0.1:5678/nusadb").await?;
 conn.execute("CREATE TABLE t (id INT NOT NULL, PRIMARY KEY (id))").await?;
@@ -265,7 +265,7 @@ assert_eq!(loaded, 3);
 // Bulk export: collect the rows into any Write.
 let mut out = Vec::new();
 let exported = conn.copy_out("COPY users TO STDOUT", &mut out)?;
-# Ok::<(), turbo::Error>(())
+# Ok::<(), nusadb::Error>(())
 ```
 
 If the source fails mid-load the driver sends `CopyFail`, and a `COPY` the server refuses (bad SQL,

@@ -9,7 +9,7 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use turbo::{AsyncConnection, AsyncPool, Config};
+use nusadb::{AsyncConnection, AsyncPool, Config};
 
 static UNIQ: AtomicU32 = AtomicU32::new(1000);
 
