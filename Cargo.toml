@@ -13,7 +13,8 @@ edition = "2021"
 rust-version = "1.75"
 description = "Fast, stable native Rust driver and ORM for NusaDB (Nusa Wire Protocol 1.1)."
 license = "Apache-2.0"
-repository = "https://github.com/rafi-latip/NusaDB"
+repository = "https://github.com/nusadb/rust"
+readme = "README.md"
 keywords = ["nusadb", "database", "sql", "driver", "orm"]
 categories = ["database"]
 
