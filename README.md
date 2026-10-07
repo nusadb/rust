@@ -38,7 +38,7 @@ nusadb = "0.1"                                            # sync, plaintext (def
 ```rust
 use nusadb::Connection;
 
-let mut conn = Connection::connect("nusadb://nusa-root@127.0.0.1:5678/nusadb")?;
+let mut conn = Connection::connect("nusadb://nusadb-root@127.0.0.1:5678/nusadb")?;
 
 conn.execute("CREATE TABLE users (id INT NOT NULL, name TEXT, PRIMARY KEY (id))")?;
 conn.query_params("INSERT INTO users VALUES ($1, $2)", &[&1_i64, &"alice"])?;
@@ -123,7 +123,7 @@ conn.unlisten("orders")?;
 ```rust
 use nusadb::{Pool, Config};
 
-let pool = Pool::new(Config::from_url("nusadb://nusa-root@127.0.0.1:5678/nusadb")?, 16)?;
+let pool = Pool::new(Config::from_url("nusadb://nusadb-root@127.0.0.1:5678/nusadb")?, 16)?;
 let mut conn = pool.get()?;            // blocks if the pool is saturated
 let n = conn.query("SELECT count(*) FROM users")?.rows.len();
 // `conn` returns to the pool on drop.
@@ -218,7 +218,7 @@ cfg.tls = Some(TlsConfig::danger_insecure());
 # async fn demo() -> nusadb::Result<()> {
 use nusadb::{AsyncConnection, AsyncPool, Config};
 
-let mut conn = AsyncConnection::connect("nusadb://nusa-root@127.0.0.1:5678/nusadb").await?;
+let mut conn = AsyncConnection::connect("nusadb://nusadb-root@127.0.0.1:5678/nusadb").await?;
 conn.execute("CREATE TABLE t (id INT NOT NULL, PRIMARY KEY (id))").await?;
 conn.query_params("INSERT INTO t VALUES ($1)", &[&1_i64]).await?;
 let rows = conn.query("SELECT id FROM t").await?;
@@ -227,7 +227,7 @@ conn.begin().await?;
 conn.execute("INSERT INTO t VALUES (2)").await?;
 conn.commit().await?;
 
-let pool = AsyncPool::new(Config::from_url("nusadb://nusa-root@127.0.0.1:5678/nusadb")?, 16)?;
+let pool = AsyncPool::new(Config::from_url("nusadb://nusadb-root@127.0.0.1:5678/nusadb")?, 16)?;
 let mut c = pool.get().await?;            // awaits a free slot; returns to the pool on drop
 let _ = c.query("SELECT 1").await?;
 # Ok(()) }

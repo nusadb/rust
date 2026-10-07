@@ -17,6 +17,8 @@ description = "Fast, stable native Rust driver and ORM for NusaDB (Nusa Wire Pro
 license = "Apache-2.0"
 repository = "https://github.com/nusadb/rust"
 readme = "README.md"
+# The test TLS certificate and key are for the integration tests only.
+exclude = ["tests/data"]
 keywords = ["nusadb", "database", "sql", "driver", "orm"]
 categories = ["database"]
 

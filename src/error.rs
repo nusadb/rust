@@ -10,7 +10,9 @@ pub enum Error {
     Io(std::io::Error),
     /// The server returned an `Error` frame: a 5-char SQLSTATE plus a human-readable message.
     Server {
-        /// The 5-character SQLSTATE code (§14). The 1.0 server emits `XX000` for most errors.
+        /// The 5-character SQLSTATE code (§14). Branch on the class (the first two characters),
+        /// not on the whole code, which may be refined within its class. `XX000` means a fault in
+        /// the server; a mistake in the query carries its own class.
         code: String,
         /// The human-readable message.
         message: String,

@@ -23,11 +23,16 @@ fn server_binary() -> Option<PathBuf> {
     } else {
         "nusadb-server"
     };
+    // An explicit binary first: `NUSADB_SERVER_BIN=/path/to/nusadb-server cargo test`.
+    if let Some(bin) = std::env::var_os("NUSADB_SERVER_BIN").map(PathBuf::from) {
+        return bin.exists().then_some(bin);
+    }
     let mut bases: Vec<PathBuf> = Vec::new();
     if let Ok(td) = std::env::var("CARGO_TARGET_DIR") {
         bases.push(PathBuf::from(td));
     }
-    // Repo target/ relative to this crate (drivers/rust).
+    // The engine workspace's target/, then this crate's own parent's.
+    bases.push(PathBuf::from("../../nusadb/target"));
     bases.push(PathBuf::from("../../target"));
     for base in bases {
         for profile in ["debug", "release"] {
@@ -624,8 +629,8 @@ fn config_url_parsing() {
     assert_eq!(cfg.database, "shop");
 
     let bare = Config::from_url("nusadb://127.0.0.1:5678/nusadb").unwrap();
-    assert_eq!(bare.user, "nusa-root"); // default
-    assert_eq!(bare.password.as_deref(), Some("nusa-root")); // default
+    assert_eq!(bare.user, "nusadb-root"); // default
+    assert_eq!(bare.password.as_deref(), Some("nusadb-root")); // default
     assert_eq!(bare.host, "127.0.0.1");
     assert_eq!(bare.port, 5678);
 
@@ -725,4 +730,137 @@ fn bytea_round_trip() {
     assert_eq!(rows.rows[2].get::<Option<Vec<u8>>>(1).unwrap(), None);
 
     conn.close();
+}
+
+#[test]
+fn array_param_binding() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found; run `cargo build -p nusadb-server` first");
+        return;
+    };
+    let server = Server::start(&bin);
+    let mut conn = Connection::connect_config(&server.config()).expect("connect");
+
+    conn.execute("CREATE TABLE pb (t TEXT[], n INT[])")
+        .expect("create table");
+
+    // A Vec<T> of scalars binds as a SQL array literal ({a,b}); special
+    // characters are quoted so they round-trip.
+    let texts: Vec<&str> = vec!["a", "b,c", "{x}"];
+    let ints: Vec<i32> = vec![10, 20, 30];
+    conn.query_params("INSERT INTO pb VALUES ($1, $2)", &[&texts, &ints])
+        .expect("insert arrays");
+
+    let rows = conn
+        .query("SELECT t::text, n::text FROM pb")
+        .expect("select");
+    assert_eq!(rows.rows[0].get::<String>(0).unwrap(), r#"{a,"b,c","{x}"}"#);
+    assert_eq!(rows.rows[0].get::<String>(1).unwrap(), "{10,20,30}");
+
+    conn.close();
+}
+
+/// Every parameter binds as the type its Rust value declares: a `&str` that looks like a number
+/// stays text (postal codes, phone numbers, string ids), through one-shot and prepared statements,
+/// and a prepared statement executed with differently typed parameters is parsed again for them.
+#[test]
+fn parameters_bind_as_their_declared_type() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found; run `cargo build -p nusadb-server` first");
+        return;
+    };
+    let server = Server::start(&bin);
+    let mut conn = Connection::connect_config(&server.config()).expect("connect");
+    conn.execute("CREATE TABLE codes (code TEXT, n INT, ratio FLOAT, ok BOOL, raw BYTEA)")
+        .unwrap();
+    for code in ["00123", "1e3", "007", "true", "abc"] {
+        conn.query_params(
+            "INSERT INTO codes (code, n, ratio, ok, raw) VALUES ($1, $2, $3, $4, $5)",
+            &[&code, &7_i32, &0.5_f64, &true, &b"\x00\x01".to_vec()],
+        )
+        .unwrap_or_else(|e| panic!("insert {code:?}: {e}"));
+    }
+    let stmt = conn
+        .prepare("INSERT INTO codes (code) VALUES ($1)")
+        .unwrap();
+    conn.query_prepared(&stmt, &[&"042"]).unwrap();
+    // The same statement with an integer now: parsed again for INT, then for TEXT once more.
+    conn.query_prepared(&stmt, &[&9_i64]).unwrap_err();
+    conn.query_prepared(&stmt, &[&"0099"]).unwrap();
+    let mut codes: Vec<String> = conn
+        .query("SELECT code FROM codes")
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| row.get::<String>(0).unwrap())
+        .collect();
+    codes.sort();
+    assert_eq!(codes, ["00123", "007", "0099", "042", "1e3", "abc", "true"]);
+    let found = conn
+        .query_params("SELECT count(*) FROM codes WHERE code = $1", &[&"00123"])
+        .unwrap();
+    assert_eq!(found.rows[0].get::<i64>(0).unwrap(), 1);
+    let raw = conn
+        .query_params("SELECT raw FROM codes WHERE code = $1", &[&"abc"])
+        .unwrap();
+    assert_eq!(raw.rows[0].get::<Vec<u8>>(0).unwrap(), b"\x00\x01".to_vec());
+}
+
+/// Cancel a long statement through `cancel_handle`, over plaintext and over TLS: the cancel
+/// request travels the way the connection does, so the server reads it either way.
+#[test]
+fn cancel_stops_a_running_statement_over_plaintext_and_tls() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found; run `cargo build -p nusadb-server` first");
+        return;
+    };
+    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let cert = data.join("localhost-cert.pem");
+    let key = data.join("localhost-key.pem");
+    for tls in [false, true] {
+        let server = if tls {
+            Server::start_with(
+                &bin,
+                &[
+                    "--tls-cert",
+                    cert.to_str().unwrap(),
+                    "--tls-key",
+                    key.to_str().unwrap(),
+                ],
+            )
+        } else {
+            Server::start(&bin)
+        };
+        let mut config = server.config();
+        if tls {
+            config.tls = Some(nusadb::TlsConfig::danger_insecure());
+        }
+        let mut conn = Connection::connect_config(&config).expect("connect");
+        let handle = conn.cancel_handle();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            handle.cancel()
+        });
+        let started = Instant::now();
+        let outcome = conn.query(
+            "SELECT count(*) FROM generate_series(1, 9000000) AS a(i), generate_series(1, 400) AS b(j)",
+        );
+        canceller.join().unwrap().expect("cancel request sent");
+        let err = outcome
+            .expect_err("the statement was cancelled")
+            .to_string();
+        assert!(err.contains("57014"), "tls={tls}: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "tls={tls}: took {:?}",
+            started.elapsed()
+        );
+        // The connection is still usable after the cancel.
+        assert_eq!(
+            conn.query("SELECT 1").unwrap().rows[0]
+                .get::<i64>(0)
+                .unwrap(),
+            1
+        );
+    }
 }

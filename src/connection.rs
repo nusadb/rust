@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::io::BufReader;
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,8 +42,8 @@ impl Default for Config {
         Self {
             host: "127.0.0.1".to_owned(),
             port: 5678,
-            user: "nusa-root".to_owned(),
-            password: Some("nusa-root".to_owned()),
+            user: "nusadb-root".to_owned(),
+            password: Some("nusadb-root".to_owned()),
             database: "nusadb".to_owned(),
             connect_timeout: None,
             tls: None,
@@ -201,17 +201,42 @@ impl QueryResult {
 #[derive(Debug, Clone)]
 pub struct Prepared {
     name: String,
+    sql: String,
 }
 
-#[cfg(feature = "async")]
 impl Prepared {
-    pub(crate) fn new(name: String) -> Self {
-        Self { name }
+    pub(crate) fn new(name: String, sql: String) -> Self {
+        Self { name, sql }
     }
 
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
+
+    pub(crate) fn sql(&self) -> &str {
+        &self.sql
+    }
+}
+
+/// The type tags of `params`, in order, for a `Parse` (§10.1); empty when none declares a type.
+pub(crate) fn param_tags(params: &[&dyn ToSql]) -> Vec<u8> {
+    let tags: Vec<u8> = params.iter().map(|p| p.type_tag().to_byte()).collect();
+    if tags.iter().all(|&t| t == 0) {
+        Vec::new()
+    } else {
+        tags
+    }
+}
+
+/// A `Parse` frame: statement `name`, its `sql`, and its parameters' declared type tags.
+pub(crate) fn parse_frame(name: &str, sql: &str, tags: &[u8]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.str(name).str(sql);
+    // A statement has at most u16::MAX parameters on the wire; more is a malformed statement the
+    // server refuses, so the count is clamped rather than wrapped.
+    w.u16(u16::try_from(tags.len()).unwrap_or(u16::MAX));
+    w.raw(&tags[..tags.len().min(usize::from(u16::MAX))]);
+    w.frame(frontend::PARSE)
 }
 
 /// A live connection to a NusaDB server.
@@ -231,10 +256,13 @@ pub struct Notification {
 /// A synchronous connection to a NusaDB server.
 pub struct Connection {
     stream: BufReader<Transport>,
-    addr: (String, u16),
+    /// The connection's address and TLS settings, for [`CancelHandle`].
+    cancel_target: Config,
     backend_pid: u32,
     backend_secret: u32,
     stmt_counter: u64,
+    /// The SQL and parameter type tags each named statement was last parsed with.
+    parsed: std::collections::HashMap<String, (String, Vec<u8>)>,
     /// Notifications received (buffered) while reading other frames; drained by `notifications()`.
     notifications: VecDeque<Notification>,
 }
@@ -263,10 +291,14 @@ impl Connection {
         let transport = build_transport(tcp, config)?;
         let mut conn = Self {
             stream: BufReader::new(transport),
-            addr: (config.host.clone(), config.port),
+            cancel_target: Config {
+                password: None,
+                ..config.clone()
+            },
             backend_pid: 0,
             backend_secret: 0,
             stmt_counter: 0,
+            parsed: std::collections::HashMap::new(),
             notifications: VecDeque::new(),
         };
         conn.handshake(config)?;
@@ -423,7 +455,7 @@ impl Connection {
     /// Run a query with positional `$1..$n` parameters (extended protocol; one-shot unnamed statement).
     pub fn query_params(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<QueryResult> {
         let encoded: Vec<Option<Vec<u8>>> = params.iter().map(|p| p.to_sql_text()).collect();
-        self.send(&Writer::new().str("").str(sql).u16(0).frame(frontend::PARSE))?;
+        self.send(&parse_frame("", sql, &param_tags(params)))?;
         self.send(&bind_frame("", "", &encoded))?;
         self.send(&describe_portal(""))?;
         self.send(&execute_portal("", 0))?;
@@ -436,17 +468,13 @@ impl Connection {
     pub fn prepare(&mut self, sql: &str) -> Result<Prepared> {
         self.stmt_counter += 1;
         let name = format!("nusadb_stmt_{}", self.stmt_counter);
-        self.send(
-            &Writer::new()
-                .str(&name)
-                .str(sql)
-                .u16(0)
-                .frame(frontend::PARSE),
-        )?;
+        self.send(&parse_frame(&name, sql, &[]))?;
         self.send(&Writer::new().frame(frontend::SYNC))?;
         // Drain to ReadyForQuery, surfacing any parse error.
         self.collect(false)?;
-        Ok(Prepared { name })
+        self.parsed
+            .insert(name.clone(), (sql.to_owned(), Vec::new()));
+        Ok(Prepared::new(name, sql.to_owned()))
     }
 
     /// Execute a previously [`Self::prepare`]d statement with parameters.
@@ -456,8 +484,18 @@ impl Connection {
         params: &[&dyn ToSql],
     ) -> Result<QueryResult> {
         let encoded: Vec<Option<Vec<u8>>> = params.iter().map(|p| p.to_sql_text()).collect();
+        // The statement's parameter types are declared when it is parsed; parse it again under the
+        // same name when these parameters declare different ones.
+        // Compared with the SQL too: a statement prepared on another connection under the same
+        // name is parsed here rather than run as this connection's own.
+        let tags = param_tags(params);
+        let parsed = (stmt.sql().to_owned(), tags);
+        if self.parsed.get(stmt.name()) != Some(&parsed) {
+            self.send(&parse_frame(stmt.name(), &parsed.0, &parsed.1))?;
+            self.parsed.insert(stmt.name().to_owned(), parsed);
+        }
         let portal = "";
-        self.send(&bind_frame(portal, &stmt.name, &encoded))?;
+        self.send(&bind_frame(portal, stmt.name(), &encoded))?;
         self.send(&describe_portal(portal))?;
         self.send(&execute_portal(portal, 0))?;
         self.send(&Writer::new().frame(frontend::SYNC))?;
@@ -710,12 +748,7 @@ impl Connection {
     /// This connection's `(pid, secret)` for out-of-band cancellation (§13).
     #[must_use]
     pub fn cancel_handle(&self) -> CancelHandle {
-        CancelHandle {
-            host: self.addr.0.clone(),
-            port: self.addr.1,
-            pid: self.backend_pid,
-            secret: self.backend_secret,
-        }
+        CancelHandle::new(&self.cancel_target, self.backend_pid, self.backend_secret)
     }
 
     /// Politely close the connection (`Terminate`). Errors are ignored — the socket closes regardless.
@@ -836,27 +869,46 @@ impl ResultAccumulator {
 /// A connection's cancellation key, usable from another connection to abort an in-flight statement.
 #[derive(Debug, Clone)]
 pub struct CancelHandle {
-    host: String,
-    port: u16,
+    /// Where the connection is, and its TLS settings: the cancel request travels the same way.
+    /// Holds no credentials.
+    target: Config,
     pid: u32,
     secret: u32,
 }
 
 impl CancelHandle {
-    #[cfg(feature = "async")]
-    pub(crate) fn new(host: String, port: u16, pid: u32, secret: u32) -> Self {
+    /// A handle for the connection that `config` reached and whose key is `(pid, secret)`.
+    pub(crate) fn new(config: &Config, pid: u32, secret: u32) -> Self {
         Self {
-            host,
-            port,
+            target: Config {
+                host: config.host.clone(),
+                port: config.port,
+                user: String::new(),
+                password: None,
+                database: String::new(),
+                connect_timeout: config.connect_timeout,
+                tls: config.tls.clone(),
+            },
             pid,
             secret,
         }
     }
 
-    /// Open a fresh connection and request cancellation of the target's in-flight statement (§13).
-    /// Best-effort: a wrong/stale key cancels nothing.
+    /// Open a fresh connection, over TLS when the original connection uses it, and request
+    /// cancellation of the target's in-flight statement (§13). Best-effort: a wrong or stale key
+    /// cancels nothing.
     pub fn cancel(&self) -> Result<()> {
-        let mut stream = TcpStream::connect((self.host.as_str(), self.port))?;
+        let tcp = match self.target.connect_timeout {
+            Some(timeout) => {
+                let addr = (self.target.host.as_str(), self.target.port)
+                    .to_socket_addrs()?
+                    .next()
+                    .ok_or_else(|| Error::Config(format!("cannot resolve {}", self.target.host)))?;
+                TcpStream::connect_timeout(&addr, timeout)?
+            }
+            None => TcpStream::connect((self.target.host.as_str(), self.target.port))?,
+        };
+        let mut stream = build_transport(tcp, &self.target)?;
         let frame = Writer::new()
             .u32(self.pid)
             .u32(self.secret)

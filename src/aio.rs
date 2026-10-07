@@ -15,8 +15,8 @@ use tokio::net::TcpStream;
 
 use crate::connection::{
     bind_frame, copy_count, decode_error, decode_notification, describe_portal, execute_portal,
-    quote_identifier, quote_literal, CancelHandle, Config, Notification, Prepared, QueryResult,
-    ResultAccumulator,
+    param_tags, parse_frame, quote_identifier, quote_literal, CancelHandle, Config, Notification,
+    Prepared, QueryResult, ResultAccumulator,
 };
 use crate::error::{Error, Result};
 use crate::protocol::{
@@ -110,10 +110,13 @@ async fn write_frames<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, frames: &[u8]
 /// An async connection to a NusaDB server.
 pub struct AsyncConnection {
     stream: BufReader<AsyncTransport>,
-    addr: (String, u16),
+    /// The connection's address and TLS settings, for [`CancelHandle`].
+    cancel_target: Config,
     backend_pid: u32,
     backend_secret: u32,
     stmt_counter: u64,
+    /// The SQL and parameter type tags each named statement was last parsed with.
+    parsed: std::collections::HashMap<String, (String, Vec<u8>)>,
     notifications: VecDeque<Notification>,
 }
 
@@ -139,10 +142,14 @@ impl AsyncConnection {
         let transport = build_async_transport(tcp, config).await?;
         let mut conn = Self {
             stream: BufReader::new(transport),
-            addr: (config.host.clone(), config.port),
+            cancel_target: Config {
+                password: None,
+                ..config.clone()
+            },
             backend_pid: 0,
             backend_secret: 0,
             stmt_counter: 0,
+            parsed: std::collections::HashMap::new(),
             notifications: VecDeque::new(),
         };
         conn.handshake(config).await?;
@@ -275,7 +282,7 @@ impl AsyncConnection {
     /// Run a query with positional `$1..$n` parameters (extended protocol, one-shot unnamed statement).
     pub async fn query_params(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<QueryResult> {
         let encoded: Vec<Option<Vec<u8>>> = params.iter().map(|p| p.to_sql_text()).collect();
-        let mut batch = Writer::new().str("").str(sql).u16(0).frame(frontend::PARSE);
+        let mut batch = parse_frame("", sql, &param_tags(params));
         batch.extend_from_slice(&bind_frame("", "", &encoded));
         batch.extend_from_slice(&describe_portal(""));
         batch.extend_from_slice(&execute_portal("", 0));
@@ -288,15 +295,13 @@ impl AsyncConnection {
     pub async fn prepare(&mut self, sql: &str) -> Result<Prepared> {
         self.stmt_counter += 1;
         let name = format!("nusadb_stmt_{}", self.stmt_counter);
-        let mut batch = Writer::new()
-            .str(&name)
-            .str(sql)
-            .u16(0)
-            .frame(frontend::PARSE);
+        let mut batch = parse_frame(&name, sql, &[]);
         batch.extend_from_slice(&Writer::new().frame(frontend::SYNC));
         self.send(&batch).await?;
         self.collect().await?;
-        Ok(Prepared::new(name))
+        self.parsed
+            .insert(name.clone(), (sql.to_owned(), Vec::new()));
+        Ok(Prepared::new(name, sql.to_owned()))
     }
 
     /// Execute a previously [`Self::prepare`]d statement with parameters.
@@ -306,7 +311,16 @@ impl AsyncConnection {
         params: &[&dyn ToSql],
     ) -> Result<QueryResult> {
         let encoded: Vec<Option<Vec<u8>>> = params.iter().map(|p| p.to_sql_text()).collect();
-        let mut batch = bind_frame("", stmt.name(), &encoded);
+        // Parse again under the same name when these parameters declare different types.
+        // Compared with the SQL too: a statement prepared on another connection under the same
+        // name is parsed here rather than run as this connection's own.
+        let parsed = (stmt.sql().to_owned(), param_tags(params));
+        let mut batch = Vec::new();
+        if self.parsed.get(stmt.name()) != Some(&parsed) {
+            batch = parse_frame(stmt.name(), &parsed.0, &parsed.1);
+            self.parsed.insert(stmt.name().to_owned(), parsed);
+        }
+        batch.extend_from_slice(&bind_frame("", stmt.name(), &encoded));
         batch.extend_from_slice(&describe_portal(""));
         batch.extend_from_slice(&execute_portal("", 0));
         batch.extend_from_slice(&Writer::new().frame(frontend::SYNC));
@@ -553,12 +567,7 @@ impl AsyncConnection {
     /// This connection's `(pid, secret)` for out-of-band cancellation (§13).
     #[must_use]
     pub fn cancel_handle(&self) -> CancelHandle {
-        CancelHandle::new(
-            self.addr.0.clone(),
-            self.addr.1,
-            self.backend_pid,
-            self.backend_secret,
-        )
+        CancelHandle::new(&self.cancel_target, self.backend_pid, self.backend_secret)
     }
 
     /// Politely close the connection (`Terminate`).

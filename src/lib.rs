@@ -13,7 +13,7 @@
 //! ```no_run
 //! use nusadb::{Connection, Value};
 //!
-//! let mut conn = Connection::connect("nusadb://nusa-root@127.0.0.1:5678/nusadb")?;
+//! let mut conn = Connection::connect("nusadb://nusadb-root@127.0.0.1:5678/nusadb")?;
 //! conn.execute("CREATE TABLE t (id INT NOT NULL, name TEXT, PRIMARY KEY (id))")?;
 //! conn.query_params("INSERT INTO t VALUES ($1, $2)", &[&1_i64, &"alice"])?;
 //!
@@ -32,7 +32,7 @@
 //! use nusadb::{Pool, Config};
 //! use nusadb::orm::{Select, Insert};
 //!
-//! let pool = Pool::new(Config::from_url("nusadb://nusa-root@127.0.0.1:5678/nusadb")?, 8)?;
+//! let pool = Pool::new(Config::from_url("nusadb://nusadb-root@127.0.0.1:5678/nusadb")?, 8)?;
 //! let mut conn = pool.get()?;
 //!
 //! conn.transaction(|tx| {

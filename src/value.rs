@@ -162,25 +162,54 @@ impl std::fmt::Display for Value {
     }
 }
 
-/// Bind a Rust value as a positional `$n` parameter. Parameters travel in **text format** (§10.4);
-/// `None` is SQL `NULL`.
+/// Bind a Rust value as a positional `$n` parameter. Parameters travel in **text format** (§10.4)
+/// with the type each declares, so the server binds them as exactly that type (a `&str` that looks
+/// like a number still binds as text); `None` is SQL `NULL`.
 pub trait ToSql {
     /// Render to the text bytes the wire carries, or `None` for SQL `NULL`.
     fn to_sql_text(&self) -> Option<Vec<u8>>;
+
+    /// The type the parameter binds as. [`TypeTag::Unknown`] (the default) lets the server infer it
+    /// from the text.
+    fn type_tag(&self) -> TypeTag {
+        TypeTag::Unknown
+    }
 }
 
 macro_rules! to_sql_display {
-    ($($t:ty),*) => {$(
+    ($tag:expr; $($t:ty),*) => {$(
         impl ToSql for $t {
             fn to_sql_text(&self) -> Option<Vec<u8>> {
                 Some(self.to_string().into_bytes())
             }
+            fn type_tag(&self) -> TypeTag {
+                $tag
+            }
         }
     )*};
 }
-to_sql_display!(i8, i16, i32, i64, u8, u16, u32, u64, f32, f64);
+to_sql_display!(TypeTag::Int; i8, i16, i32, i64, u8, u16, u32);
+to_sql_display!(TypeTag::Float; f32, f64);
+
+// A `u64` past `i64::MAX` does not fit an `INT`; it binds as `NUMERIC` so it is never wrapped.
+impl ToSql for u64 {
+    fn to_sql_text(&self) -> Option<Vec<u8>> {
+        Some(self.to_string().into_bytes())
+    }
+    fn type_tag(&self) -> TypeTag {
+        if i64::try_from(*self).is_ok() {
+            TypeTag::Int
+        } else {
+            TypeTag::Numeric
+        }
+    }
+}
 
 impl ToSql for bool {
+    fn type_tag(&self) -> TypeTag {
+        TypeTag::Bool
+    }
+
     fn to_sql_text(&self) -> Option<Vec<u8>> {
         Some(if *self {
             b"true".to_vec()
@@ -191,12 +220,20 @@ impl ToSql for bool {
 }
 
 impl ToSql for str {
+    fn type_tag(&self) -> TypeTag {
+        TypeTag::Text
+    }
+
     fn to_sql_text(&self) -> Option<Vec<u8>> {
         Some(self.as_bytes().to_vec())
     }
 }
 
 impl ToSql for String {
+    fn type_tag(&self) -> TypeTag {
+        TypeTag::Text
+    }
+
     fn to_sql_text(&self) -> Option<Vec<u8>> {
         Some(self.clone().into_bytes())
     }
@@ -206,10 +243,17 @@ impl<T: ToSql> ToSql for Option<T> {
     fn to_sql_text(&self) -> Option<Vec<u8>> {
         self.as_ref().and_then(ToSql::to_sql_text)
     }
+    fn type_tag(&self) -> TypeTag {
+        self.as_ref().map_or(TypeTag::Unknown, ToSql::type_tag)
+    }
 }
 
 // Raw bytes bind as the BYTEA text form `\x<hex>`, which the server coerces into a BYTEA column.
 impl ToSql for [u8] {
+    fn type_tag(&self) -> TypeTag {
+        TypeTag::Bytes
+    }
+
     fn to_sql_text(&self) -> Option<Vec<u8>> {
         Some(Value::Bytes(self.to_vec()).to_string().into_bytes())
     }
@@ -219,11 +263,102 @@ impl ToSql for Vec<u8> {
     fn to_sql_text(&self) -> Option<Vec<u8>> {
         self.as_slice().to_sql_text()
     }
+    fn type_tag(&self) -> TypeTag {
+        TypeTag::Bytes
+    }
 }
 
 impl<T: ToSql + ?Sized> ToSql for &T {
     fn to_sql_text(&self) -> Option<Vec<u8>> {
         (**self).to_sql_text()
+    }
+    fn type_tag(&self) -> TypeTag {
+        (**self).type_tag()
+    }
+}
+
+/// Render one already-encoded array element into a `{...}` literal, quoting only when the token
+/// would otherwise be ambiguous (empty, `NULL`, or containing a delimiter / quote / backslash /
+/// whitespace). `None` is the unquoted SQL `NULL`.
+fn array_element_text(rendered: Option<Vec<u8>>) -> String {
+    match rendered {
+        None => "NULL".to_string(),
+        Some(bytes) => {
+            let s = String::from_utf8_lossy(&bytes);
+            let needs_quote = s.is_empty()
+                || s.eq_ignore_ascii_case("NULL")
+                || s.chars()
+                    .any(|c| matches!(c, '{' | '}' | ',' | '"' | '\\') || c.is_whitespace());
+            if !needs_quote {
+                return s.into_owned();
+            }
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('"');
+            for c in s.chars() {
+                if c == '\\' || c == '"' {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            out.push('"');
+            out
+        }
+    }
+}
+
+/// Build a SQL array literal `{elem,elem,...}` from each element's already-encoded text.
+fn array_literal<I: IntoIterator<Item = Option<Vec<u8>>>>(items: I) -> Vec<u8> {
+    let mut out = String::from("{");
+    for (i, item) in items.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&array_element_text(item));
+    }
+    out.push('}');
+    out.into_bytes()
+}
+
+/// Bind a slice / `Vec` of scalars as a SQL array literal (`{a,b}`). `u8` is left out on purpose:
+/// a `[u8]` / `Vec<u8>` is BYTEA, above.
+macro_rules! to_sql_array {
+    ($($t:ty),*) => {$(
+        impl ToSql for [$t] {
+            fn to_sql_text(&self) -> Option<Vec<u8>> {
+                Some(array_literal(self.iter().map(ToSql::to_sql_text)))
+            }
+            fn type_tag(&self) -> TypeTag {
+                TypeTag::Array
+            }
+        }
+        impl ToSql for Vec<$t> {
+            fn to_sql_text(&self) -> Option<Vec<u8>> {
+                self.as_slice().to_sql_text()
+            }
+            fn type_tag(&self) -> TypeTag {
+                TypeTag::Array
+            }
+        }
+    )*};
+}
+to_sql_array!(i16, i32, i64, f32, f64, bool, String);
+
+// `&str` elements need their own arm: the element type is a reference, not a value type.
+impl ToSql for [&str] {
+    fn to_sql_text(&self) -> Option<Vec<u8>> {
+        Some(array_literal(self.iter().map(ToSql::to_sql_text)))
+    }
+    fn type_tag(&self) -> TypeTag {
+        TypeTag::Array
+    }
+}
+
+impl ToSql for Vec<&str> {
+    fn to_sql_text(&self) -> Option<Vec<u8>> {
+        self.as_slice().to_sql_text()
+    }
+    fn type_tag(&self) -> TypeTag {
+        TypeTag::Array
     }
 }
 
@@ -232,6 +367,18 @@ impl ToSql for Value {
         match self {
             Self::Null => None,
             other => Some(other.to_string().into_bytes()),
+        }
+    }
+    fn type_tag(&self) -> TypeTag {
+        match self {
+            Self::Null => TypeTag::Unknown,
+            Self::Bool(_) => TypeTag::Bool,
+            Self::Int(_) => TypeTag::Int,
+            Self::Float(_) => TypeTag::Float,
+            Self::Numeric(_) => TypeTag::Numeric,
+            Self::Text(_) => TypeTag::Text,
+            Self::Bytes(_) => TypeTag::Bytes,
+            Self::Typed { tag, .. } => *tag,
         }
     }
 }

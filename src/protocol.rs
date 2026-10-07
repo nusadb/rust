@@ -165,6 +165,30 @@ pub enum TypeTag {
 }
 
 impl TypeTag {
+    /// The wire tag byte (§9.2).
+    #[must_use]
+    pub const fn to_byte(self) -> u8 {
+        match self {
+            Self::Unknown => 0x00,
+            Self::Bool => 0x01,
+            Self::Int => 0x02,
+            Self::Float => 0x03,
+            Self::Numeric => 0x04,
+            Self::Text => 0x05,
+            Self::Bytes => 0x06,
+            Self::Date => 0x07,
+            Self::Time => 0x08,
+            Self::TimeTz => 0x09,
+            Self::Timestamp => 0x0A,
+            Self::TimestampTz => 0x0B,
+            Self::Interval => 0x0C,
+            Self::Uuid => 0x0D,
+            Self::Json => 0x0E,
+            Self::Array => 0x0F,
+            Self::Vector => 0x10,
+        }
+    }
+
     /// Map a wire tag byte to a [`TypeTag`]; unknown bytes become [`TypeTag::Unknown`].
     #[must_use]
     pub const fn from_byte(tag: u8) -> Self {

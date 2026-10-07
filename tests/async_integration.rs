@@ -19,10 +19,15 @@ fn server_binary() -> Option<PathBuf> {
     } else {
         "nusadb-server"
     };
+    // An explicit binary first: `NUSADB_SERVER_BIN=/path/to/nusadb-server cargo test`.
+    if let Some(bin) = std::env::var_os("NUSADB_SERVER_BIN").map(PathBuf::from) {
+        return bin.exists().then_some(bin);
+    }
     let mut bases: Vec<PathBuf> = Vec::new();
     if let Ok(td) = std::env::var("CARGO_TARGET_DIR") {
         bases.push(PathBuf::from(td));
     }
+    bases.push(PathBuf::from("../../nusadb/target"));
     bases.push(PathBuf::from("../../target"));
     for base in bases {
         for profile in ["debug", "release"] {
