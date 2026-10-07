@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::protocol::{
-    self, auth, backend, frontend, Frame, Reader, TypeTag, Writer, PROTOCOL_MAGIC, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, SCRAM_MECHANISM,
+    self, auth, backend, frontend, Frame, Reader, TransactionStatus, TypeTag, Writer,
+    PROTOCOL_MAGIC, PROTOCOL_MAJOR, PROTOCOL_MINOR, SCRAM_MECHANISM,
 };
 use crate::scram::Scram;
 use crate::tls::TlsConfig;
@@ -263,8 +263,15 @@ pub struct Connection {
     stmt_counter: u64,
     /// The SQL and parameter type tags each named statement was last parsed with.
     parsed: std::collections::HashMap<String, (String, Vec<u8>)>,
+    /// Statements [`Connection::prepare_cached`] keeps, by SQL, oldest first.
+    stmt_cache: std::collections::HashMap<String, Prepared>,
+    stmt_cache_order: VecDeque<String>,
     /// Notifications received (buffered) while reading other frames; drained by `notifications()`.
     notifications: VecDeque<Notification>,
+    /// The transaction status the last `ReadyForQuery` reported.
+    txn_status: TransactionStatus,
+    /// Set when reading or writing the socket failed: the connection's state is unknown.
+    broken: bool,
 }
 
 impl Connection {
@@ -299,14 +306,22 @@ impl Connection {
             backend_secret: 0,
             stmt_counter: 0,
             parsed: std::collections::HashMap::new(),
+            stmt_cache: std::collections::HashMap::new(),
+            stmt_cache_order: VecDeque::new(),
             notifications: VecDeque::new(),
+            txn_status: TransactionStatus::Idle,
+            broken: false,
         };
         conn.handshake(config)?;
         Ok(conn)
     }
 
     fn send(&mut self, frame: &[u8]) -> Result<()> {
-        protocol::write_frame(self.stream.get_mut(), frame)
+        let sent = protocol::write_frame(self.stream.get_mut(), frame);
+        if sent.is_err() {
+            self.broken = true;
+        }
+        sent
     }
 
     /// Read one frame off the wire, transparently buffering any asynchronous `NotificationResponse`
@@ -315,7 +330,13 @@ impl Connection {
     /// they are collected for `notifications()` rather than mistaken for an unexpected message.
     fn recv(&mut self) -> Result<Frame> {
         loop {
-            let frame = protocol::read_frame(&mut self.stream)?;
+            let frame =
+                protocol::read_frame(&mut self.stream).inspect_err(|_| self.broken = true)?;
+            if frame.kind == backend::READY {
+                if let Some(status) = TransactionStatus::from_ready(&frame.payload) {
+                    self.txn_status = status;
+                }
+            }
             if frame.kind == backend::NOTIFICATION_RESPONSE {
                 let note = decode_notification(&frame)?;
                 self.notifications.push_back(note);
@@ -480,6 +501,96 @@ impl Connection {
         Ok(Prepared::new(name, sql.to_owned()))
     }
 
+    /// Free a prepared statement on the server. Using it afterwards on this connection prepares it
+    /// again.
+    ///
+    /// # Errors
+    /// A server or I/O error.
+    pub fn close_prepared(&mut self, stmt: &Prepared) -> Result<()> {
+        self.parsed.remove(stmt.name());
+        if self
+            .stmt_cache
+            .get(stmt.sql())
+            .is_some_and(|c| c.name() == stmt.name())
+        {
+            self.stmt_cache.remove(stmt.sql());
+            self.stmt_cache_order.retain(|sql| sql != stmt.sql());
+        }
+        self.send(&close_statement(stmt.name()))?;
+        self.send(&Writer::new().frame(frontend::SYNC))?;
+        self.collect(false).map(|_| ())
+    }
+
+    /// [`Self::prepare`], reusing the statement this connection already prepared for the same SQL.
+    /// Up to [`STATEMENT_CACHE_SIZE`] statements are kept; past that the oldest is closed.
+    ///
+    /// # Errors
+    /// A server or I/O error.
+    pub fn prepare_cached(&mut self, sql: &str) -> Result<Prepared> {
+        if let Some(stmt) = self.stmt_cache.get(sql) {
+            return Ok(stmt.clone());
+        }
+        let stmt = self.prepare(sql)?;
+        self.stmt_cache.insert(sql.to_owned(), stmt.clone());
+        self.stmt_cache_order.push_back(sql.to_owned());
+        while self.stmt_cache_order.len() > STATEMENT_CACHE_SIZE {
+            if let Some(oldest) = self.stmt_cache_order.pop_front() {
+                if let Some(evicted) = self.stmt_cache.remove(&oldest) {
+                    // The new statement is ready either way; a failed close only leaves the old
+                    // one allocated on the server (and marks the connection broken on I/O).
+                    let _ = self.close_prepared(&evicted);
+                }
+            }
+        }
+        Ok(stmt)
+    }
+
+    /// Run a query and read its rows a batch at a time (1024 rows per round trip), so a result of
+    /// any size is never held whole. The connection is busy until the stream ends or is dropped.
+    ///
+    /// # Errors
+    /// A server or I/O error while starting the query; errors while reading come from the stream.
+    pub fn query_stream(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<RowStream<'_>> {
+        self.query_stream_with(sql, params, 1024)
+    }
+
+    /// [`Self::query_stream`] reading `batch_rows` rows per round trip (at least 1).
+    ///
+    /// # Errors
+    /// As [`Self::query_stream`].
+    pub fn query_stream_with(
+        &mut self,
+        sql: &str,
+        params: &[&dyn ToSql],
+        batch_rows: u32,
+    ) -> Result<RowStream<'_>> {
+        let encoded: Vec<Option<Vec<u8>>> = params
+            .iter()
+            .map(|p| p.try_to_sql_text())
+            .collect::<Result<_>>()?;
+        self.send(&parse_frame("", sql, &param_tags(params)))?;
+        self.send(&bind_frame("", "", &encoded))?;
+        self.send(&describe_portal(""))?;
+        self.send(&execute_portal("", batch_rows.max(1)))?;
+        let mut stream = RowStream {
+            conn: self,
+            state: StreamState::new(),
+            batch: batch_rows.max(1),
+        };
+        stream.fetch(false)?;
+        Ok(stream)
+    }
+
+    /// End an extended-query exchange: `Sync`, then read through `ReadyForQuery`.
+    fn sync_and_drain(&mut self) -> Result<()> {
+        self.send(&Writer::new().frame(frontend::SYNC))?;
+        loop {
+            if self.recv()?.kind == backend::READY {
+                return Ok(());
+            }
+        }
+    }
+
     /// Execute a previously [`Self::prepare`]d statement with parameters.
     pub fn query_prepared(
         &mut self,
@@ -505,7 +616,9 @@ impl Connection {
         self.send(&describe_portal(portal))?;
         self.send(&execute_portal(portal, 0))?;
         self.send(&Writer::new().frame(frontend::SYNC))?;
+        // A failed exchange may have failed at the Parse: forget it, so the next use parses again.
         self.collect(false)
+            .inspect_err(|_| _ = self.parsed.remove(stmt.name()))
     }
 
     /// Run a statement and return the affected/returned row count (parsed from its command tag).
@@ -638,8 +751,12 @@ impl Connection {
     }
 
     /// Commit the open transaction (`COMMIT`).
+    ///
+    /// # Errors
+    /// [`Error::TransactionRolledBack`] when a statement in it had failed, so the server rolled
+    /// it back instead of committing (its work is gone); otherwise a server or I/O error.
     pub fn commit(&mut self) -> Result<()> {
-        self.query("COMMIT").map(|_| ())
+        crate::transaction::committed(&self.query("COMMIT")?.tag)
     }
 
     /// Roll back the open transaction (`ROLLBACK`).
@@ -708,10 +825,14 @@ impl Connection {
         if let Some(note) = self.notifications.pop_front() {
             return Ok(Some(note));
         }
+        // Wait for the first byte without consuming any, so a timeout never cuts a frame in half.
         self.stream.get_ref().tcp().set_read_timeout(timeout).ok();
-        let result = protocol::read_frame(&mut self.stream);
+        let ready = std::io::BufRead::fill_buf(&mut self.stream).map(|_| ());
         // Restore blocking reads so ordinary queries are unaffected.
         self.stream.get_ref().tcp().set_read_timeout(None).ok();
+        let result = ready.map_err(Error::from).and_then(|()| {
+            protocol::read_frame(&mut self.stream).inspect_err(|_| self.broken = true)
+        });
         match result {
             Ok(frame) if frame.kind == backend::NOTIFICATION_RESPONSE => {
                 Ok(Some(decode_notification(&frame)?))
@@ -728,8 +849,25 @@ impl Connection {
             {
                 Ok(None)
             }
-            Err(e) => Err(e),
+            Err(e) => {
+                self.broken = true;
+                Err(e)
+            }
         }
+    }
+
+    /// Start a transaction at the session's default isolation level, as a guard that rolls it back
+    /// if dropped without [`commit`](crate::Transaction::commit).
+    ///
+    /// # Errors
+    /// Fails when a transaction is already in progress, or on a server or I/O error.
+    pub fn start_transaction(&mut self) -> Result<crate::Transaction<'_>> {
+        self.build_transaction().begin()
+    }
+
+    /// Set a transaction's options (its isolation level) before starting it.
+    pub fn build_transaction(&mut self) -> crate::TransactionBuilder<'_> {
+        crate::TransactionBuilder::new(self)
     }
 
     /// Run `work` inside a transaction: `BEGIN`, then `COMMIT` on `Ok` or `ROLLBACK` on `Err`
@@ -757,6 +895,31 @@ impl Connection {
         CancelHandle::new(&self.cancel_target, self.backend_pid, self.backend_secret)
     }
 
+    /// Where this connection's transaction stands, as of the last statement it ran.
+    #[must_use]
+    pub fn transaction_status(&self) -> TransactionStatus {
+        self.txn_status
+    }
+
+    /// Whether this connection is inside a transaction (open or failed).
+    #[must_use]
+    pub fn in_transaction(&self) -> bool {
+        self.txn_status != TransactionStatus::Idle
+    }
+
+    /// Bound every read of the socket (`None` for no bound); a read past it fails and breaks the
+    /// connection.
+    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) {
+        self.stream.get_ref().tcp().set_read_timeout(timeout).ok();
+    }
+
+    /// Whether reading or writing the socket has failed or the server's reply could not be read.
+    /// A broken connection's state is unknown; drop it rather than reuse it.
+    #[must_use]
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+
     /// Politely close the connection (`Terminate`). Errors are ignored — the socket closes regardless.
     pub fn close(mut self) {
         let _ = self.send(&Writer::new().frame(frontend::TERMINATE));
@@ -767,7 +930,11 @@ impl Connection {
         let mut acc = ResultAccumulator::new();
         loop {
             let frame = self.recv()?;
-            if let Some(result) = acc.push(&frame)? {
+            // Anything but the server's own error leaves the rest of the response unread.
+            let pushed = acc
+                .push(&frame)
+                .inspect_err(|e| self.broken |= !matches!(e, Error::Server { .. }))?;
+            if let Some(result) = pushed {
                 return Ok(result);
             }
         }
@@ -869,6 +1036,183 @@ impl ResultAccumulator {
             }
         }
         Ok(None)
+    }
+}
+
+/// How many statements [`Connection::prepare_cached`] keeps per connection.
+pub const STATEMENT_CACHE_SIZE: usize = 256;
+
+/// A `Close` frame for statement `name`.
+pub(crate) fn close_statement(name: &str) -> Vec<u8> {
+    Writer::new().u8(b'S').str(name).frame(frontend::CLOSE)
+}
+
+/// What one frame of a row stream meant.
+pub(crate) enum StreamStep {
+    /// Keep reading.
+    More,
+    /// The batch is complete; more rows remain.
+    Suspended,
+    /// The query is complete; `Sync` ends the exchange.
+    Complete,
+    /// The server reported an error; `Sync` ends the exchange.
+    Failed(Error),
+}
+
+/// The decoding side of a row stream, shared by the sync and async streams.
+pub(crate) struct StreamState {
+    pub(crate) columns: Arc<Vec<String>>,
+    pub(crate) types: Vec<TypeTag>,
+    pub(crate) buffered: VecDeque<Row>,
+    pub(crate) tag: Option<String>,
+    /// The exchange is over: the server has sent `ReadyForQuery`.
+    pub(crate) done: bool,
+    /// The stream has handed out an error and yields nothing more.
+    pub(crate) stopped: bool,
+}
+
+impl StreamState {
+    pub(crate) fn new() -> Self {
+        Self {
+            columns: Arc::new(Vec::new()),
+            types: Vec::new(),
+            buffered: VecDeque::new(),
+            tag: None,
+            done: false,
+            stopped: false,
+        }
+    }
+
+    pub(crate) fn push(&mut self, frame: &Frame) -> Result<StreamStep> {
+        match frame.kind {
+            backend::ROW_DESCRIPTION | backend::ROW_DESCRIPTION_TYPED => {
+                let typed = frame.kind == backend::ROW_DESCRIPTION_TYPED;
+                let mut r = Reader::new(&frame.payload);
+                let n = r.u16()? as usize;
+                let mut names = Vec::with_capacity(n);
+                let mut types = Vec::with_capacity(n);
+                for _ in 0..n {
+                    names.push(r.str()?);
+                    types.push(if typed {
+                        TypeTag::from_byte(r.u8()?)
+                    } else {
+                        TypeTag::Unknown
+                    });
+                }
+                self.columns = Arc::new(names);
+                self.types = types;
+            }
+            backend::DATA_ROW => {
+                let mut r = Reader::new(&frame.payload);
+                let fields = r.fields()?;
+                let mut values = Vec::with_capacity(fields.len());
+                for (i, field) in fields.into_iter().enumerate() {
+                    let tag = self.types.get(i).copied().unwrap_or(TypeTag::Unknown);
+                    values.push(Value::decode(field, tag)?);
+                }
+                self.buffered.push_back(Row {
+                    columns: Arc::clone(&self.columns),
+                    values,
+                });
+            }
+            backend::PORTAL_SUSPENDED => return Ok(StreamStep::Suspended),
+            backend::COMMAND_COMPLETE => {
+                self.tag = Some(Reader::new(&frame.payload).str()?);
+                return Ok(StreamStep::Complete);
+            }
+            backend::ERROR => return Ok(StreamStep::Failed(decode_error(&frame.payload))),
+            backend::PARSE_COMPLETE | backend::BIND_COMPLETE | backend::NO_DATA => {}
+            other => {
+                return Err(Error::Protocol(format!(
+                    "unexpected message {:?} in a row stream",
+                    other as char
+                )))
+            }
+        }
+        Ok(StreamStep::More)
+    }
+}
+
+/// The rows of a query, read a batch at a time (see [`Connection::query_stream`]). An iterator of
+/// `Result<Row>`; an error ends it. Dropping it before the end leaves the connection ready for
+/// its next statement (a stream leaked with `mem::forget` does not, and the connection must be
+/// dropped).
+pub struct RowStream<'c> {
+    conn: &'c mut Connection,
+    state: StreamState,
+    batch: u32,
+}
+
+impl RowStream<'_> {
+    /// The result's column names.
+    #[must_use]
+    pub fn columns(&self) -> &[String] {
+        &self.state.columns
+    }
+
+    /// The result's column types.
+    #[must_use]
+    pub fn column_types(&self) -> &[TypeTag] {
+        &self.state.types
+    }
+
+    /// The command tag (`SELECT n`), once every row has been read.
+    #[must_use]
+    pub fn tag(&self) -> Option<&str> {
+        self.state.tag.as_deref()
+    }
+
+    /// Read the next batch (the first call also reads the row description). `ask` sends the
+    /// `Execute` for it; the first batch's was sent with the query.
+    fn fetch(&mut self, ask: bool) -> Result<()> {
+        if ask {
+            self.conn.send(&execute_portal("", self.batch))?;
+        }
+        loop {
+            let frame = self.conn.recv()?;
+            match self.state.push(&frame)? {
+                StreamStep::More => {}
+                StreamStep::Suspended => return Ok(()),
+                StreamStep::Complete => {
+                    self.conn.sync_and_drain()?;
+                    self.state.done = true;
+                    return Ok(());
+                }
+                StreamStep::Failed(error) => {
+                    self.conn.sync_and_drain()?;
+                    self.state.done = true;
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+impl Iterator for RowStream<'_> {
+    type Item = Result<Row>;
+
+    fn next(&mut self) -> Option<Result<Row>> {
+        loop {
+            if let Some(row) = self.state.buffered.pop_front() {
+                return Some(Ok(row));
+            }
+            if self.state.done || self.state.stopped {
+                return None;
+            }
+            if let Err(e) = self.fetch(true) {
+                self.state.stopped = true;
+                return Some(Err(e));
+            }
+        }
+    }
+}
+
+impl Drop for RowStream<'_> {
+    fn drop(&mut self) {
+        // Rows left unread: end the exchange so the connection is ready for its next statement.
+        if !self.state.done && !self.conn.is_broken() {
+            let _ = self.conn.sync_and_drain();
+        }
     }
 }
 

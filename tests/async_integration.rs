@@ -9,7 +9,7 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use nusadb::{AsyncConnection, AsyncPool, Config};
+use nusadb::{AsyncConnection, AsyncPool, Config, Error, PoolOptions, TransactionStatus};
 
 static UNIQ: AtomicU32 = AtomicU32::new(1000);
 
@@ -329,4 +329,235 @@ async fn async_copy_in_and_out() {
     );
 
     conn.close().await;
+}
+
+async fn first_text(conn: &mut AsyncConnection, sql: &str) -> String {
+    conn.query(sql).await.unwrap().rows[0].get(0).unwrap()
+}
+
+async fn first_int(conn: &mut AsyncConnection, sql: &str) -> i64 {
+    conn.query(sql).await.unwrap().rows[0].get(0).unwrap()
+}
+
+#[tokio::test]
+async fn async_status_commit_and_statement_cache() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let mut conn = AsyncConnection::connect_config(&server.config())
+        .await
+        .unwrap();
+    conn.execute("CREATE TABLE t (id INT NOT NULL, PRIMARY KEY (id))")
+        .await
+        .unwrap();
+    conn.begin().await.unwrap();
+    assert_eq!(conn.transaction_status(), TransactionStatus::InTransaction);
+    conn.execute("INSERT INTO t VALUES (1)").await.unwrap();
+    assert!(conn.execute("INSERT INTO t VALUES (1)").await.is_err());
+    assert_eq!(conn.transaction_status(), TransactionStatus::Failed);
+    let err = conn.commit().await.unwrap_err();
+    assert!(matches!(err, Error::TransactionRolledBack(_)), "{err:?}");
+    assert_eq!(conn.transaction_status(), TransactionStatus::Idle);
+    assert_eq!(first_int(&mut conn, "SELECT count(*) FROM t").await, 0);
+
+    let a = conn.prepare_cached("SELECT $1 + 1").await.unwrap();
+    let b = conn.prepare_cached("SELECT $1 + 1").await.unwrap();
+    assert_eq!(format!("{a:?}"), format!("{b:?}"));
+    conn.close_prepared(&a).await.unwrap();
+    let row = &conn.query_prepared(&a, &[&1_i64]).await.unwrap().rows[0];
+    assert_eq!(row.get::<i64>(0).unwrap(), 2);
+    let first = conn.prepare_cached("SELECT 0").await.unwrap();
+    for i in 1..=nusadb::STATEMENT_CACHE_SIZE {
+        conn.prepare_cached(&format!("SELECT {i}")).await.unwrap();
+    }
+    let again = conn.prepare_cached("SELECT 0").await.unwrap();
+    assert_ne!(format!("{first:?}"), format!("{again:?}"), "evicted");
+    let row = &conn.query_prepared(&first, &[]).await.unwrap().rows[0];
+    assert_eq!(row.get::<i64>(0).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn async_row_stream() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let mut conn = AsyncConnection::connect_config(&server.config())
+        .await
+        .unwrap();
+    let sql = "SELECT i FROM generate_series(1, $1) AS g(i)";
+    let mut stream = conn
+        .query_stream_with(sql, &[&5000_i64], 100)
+        .await
+        .unwrap();
+    assert_eq!(stream.columns(), ["i"]);
+    let mut expected = 1_i64;
+    while let Some(row) = stream.next().await {
+        assert_eq!(row.unwrap().get::<i64>(0).unwrap(), expected);
+        expected += 1;
+    }
+    assert_eq!((expected, stream.tag()), (5001, Some("SELECT 5000")));
+    drop(stream);
+
+    // Dropped part way: the connection finishes the exchange before its next statement.
+    let mut stream = conn
+        .query_stream_with(sql, &[&5000_i64], 100)
+        .await
+        .unwrap();
+    stream.next().await.unwrap().unwrap();
+    drop(stream);
+    assert_eq!(first_int(&mut conn, "SELECT 7").await, 7);
+    assert_eq!(conn.transaction_status(), TransactionStatus::Idle);
+
+    let err = conn
+        .query_stream("SELECT * FROM nosuch", &[])
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), Some(nusadb::sqlstate::UNDEFINED_TABLE));
+    assert_eq!(first_int(&mut conn, "SELECT 8").await, 8);
+}
+
+#[tokio::test]
+async fn async_pool_options_and_return_cleanup() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let pool = AsyncPool::with_options(
+        server.config(),
+        PoolOptions::new(1).acquire_timeout(Some(Duration::from_millis(300))),
+    );
+    {
+        let mut conn = pool.get().await.unwrap();
+        conn.execute("CREATE TABLE t (id INT NOT NULL, PRIMARY KEY (id))")
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let err = pool.get().await.err().unwrap();
+        assert!(matches!(err, Error::Pool(_)), "{err:?}");
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        conn.execute("SET search_path TO app").await.unwrap();
+        conn.begin().await.unwrap();
+        conn.execute("INSERT INTO public.t VALUES (1)")
+            .await
+            .unwrap();
+    }
+    {
+        let mut conn = pool.get().await.unwrap();
+        assert!(!conn.in_transaction());
+        assert_eq!(
+            first_int(&mut conn, "SELECT count(*) FROM public.t").await,
+            0
+        );
+        assert_eq!(
+            first_text(&mut conn, "SHOW search_path").await,
+            "\"$user\", public"
+        );
+        // Returned with a row stream dropped part way.
+        let mut stream = conn
+            .query_stream_with("SELECT i FROM generate_series(1, 1000) AS g(i)", &[], 10)
+            .await
+            .unwrap();
+        stream.next().await.unwrap().unwrap();
+    }
+    {
+        let mut conn = pool.get().await.unwrap();
+        assert_eq!(first_int(&mut conn, "SELECT 9").await, 9);
+        conn.discard();
+    }
+    assert_eq!(pool.idle(), 0);
+    let mut conn = pool.get().await.unwrap();
+    assert_eq!(first_int(&mut conn, "SELECT 10").await, 10);
+}
+
+#[tokio::test]
+async fn async_cancelled_call_breaks_the_connection_and_the_pool_drops_it() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let slow = "SELECT count(*) FROM generate_series(1, 3000000) AS g(i)";
+    let mut conn = AsyncConnection::connect_config(&server.config())
+        .await
+        .unwrap();
+    let cancelled = tokio::time::timeout(Duration::from_micros(50), conn.query(slow)).await;
+    assert!(cancelled.is_err(), "the query must still be running");
+    assert!(conn.is_broken());
+    assert!(conn
+        .query("SELECT 1")
+        .await
+        .unwrap_err()
+        .is_connection_error());
+
+    let pool = AsyncPool::with_options(server.config(), PoolOptions::new(1));
+    {
+        let mut conn = pool.get().await.unwrap();
+        let cancelled = tokio::time::timeout(Duration::from_micros(50), conn.query(slow)).await;
+        assert!(cancelled.is_err());
+    }
+    assert_eq!(pool.idle(), 0, "a broken connection is not pooled");
+    let mut conn = pool.get().await.unwrap();
+    assert_eq!(first_int(&mut conn, "SELECT 777").await, 777);
+    assert_eq!(first_int(&mut conn, "SELECT 888").await, 888);
+}
+
+#[tokio::test]
+async fn async_notification_poll_timeout_keeps_the_connection() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let mut conn = AsyncConnection::connect_config(&server.config())
+        .await
+        .unwrap();
+    conn.listen("ch").await.unwrap();
+    let none = conn
+        .poll_notification(Some(Duration::from_millis(50)))
+        .await
+        .unwrap();
+    assert!(none.is_none());
+    assert!(!conn.is_broken());
+    assert_eq!(first_int(&mut conn, "SELECT 5").await, 5);
+    let mut other = AsyncConnection::connect_config(&server.config())
+        .await
+        .unwrap();
+    other.notify("ch", Some("hi")).await.unwrap();
+    let note = conn
+        .poll_notification(Some(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(note.payload, "hi");
+}
+
+#[tokio::test]
+async fn async_idle_timeout_closes_every_expired_connection() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let pool = AsyncPool::with_options(
+        server.config(),
+        PoolOptions::new(2).idle_timeout(Some(Duration::from_millis(150))),
+    );
+    let old = pool.get().await.unwrap();
+    let fresh = pool.get().await.unwrap();
+    drop(old);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(fresh);
+    assert_eq!(pool.idle(), 2);
+    let _conn = pool.get().await.unwrap();
+    assert_eq!(
+        pool.idle(),
+        0,
+        "the expired connection under the fresh one is closed"
+    );
 }

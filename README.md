@@ -101,7 +101,29 @@ microsecond precision; a `TIMESTAMPTZ` is sent as UTC and keeps its exact instan
 let stmt = conn.prepare("SELECT name FROM users WHERE id = $1")?;
 let a = conn.query_prepared(&stmt, &[&1_i64])?;
 let b = conn.query_prepared(&stmt, &[&2_i64])?;
+conn.close_prepared(&stmt)?;   // free it on the server
 ```
+
+`prepare_cached(sql)` returns the statement this connection already prepared for the same SQL,
+preparing it on first use. A connection keeps up to `STATEMENT_CACHE_SIZE` (256) of them and closes
+the oldest past that; a closed statement still works and is prepared again when next used.
+
+## Streaming large results
+
+`query` reads the whole result before returning. `query_stream` reads it a batch at a time (1024
+rows per round trip, or your own size with `query_stream_with`), so the driver never holds more than
+one batch:
+
+```rust
+let mut total = 0_i64;
+for row in conn.query_stream("SELECT amount FROM payments WHERE day = $1", &[&day])? {
+    total += row?.get::<i64>(0)?;
+}
+```
+
+Dropping the stream early is fine: the connection ends the exchange and is ready for its next
+statement. `AsyncConnection::query_stream` returns a stream read with `while let Some(row) =
+stream.next().await`.
 
 ## Transactions
 
@@ -113,9 +135,46 @@ conn.transaction(|tx| {
 })?; // COMMIT on Ok, ROLLBACK on Err
 ```
 
+Or hold the transaction as a value. It rolls back when dropped without `commit()`, so an early
+return or a `?` never leaves it open:
+
+```rust
+use nusadb::IsolationLevel;
+
+let mut tx = conn.build_transaction().isolation(IsolationLevel::Serializable).begin()?;
+tx.execute("UPDATE accounts SET balance = balance - 10 WHERE id = 1")?;
+tx.commit()?;
+```
+
+`start_transaction()` is the same with the default isolation level. Starting one while another is
+open is an error.
+
+When a statement inside a transaction fails, the server rolls the whole transaction back at
+`COMMIT`. `commit()` then returns `Error::TransactionRolledBack`, so lost work is never reported as
+saved. `transaction_status()` says where the connection stands (`Idle`, `InTransaction`, or `Failed`
+after an error), as of the last statement it ran.
+
 Inside an open transaction, `savepoint(name)` marks a point you can later undo to with
 `rollback_to_savepoint(name)` (the transaction stays open) or forget with
 `release_savepoint(name)`. The async `AsyncConnection` has the same three methods.
+
+## Errors
+
+A server error carries its SQLSTATE code. `nusadb::sqlstate` names the codes the server reports, and
+`Error` has helpers for the common decisions:
+
+```rust
+use nusadb::sqlstate;
+
+match conn.execute("INSERT INTO users VALUES (1, 'alice')") {
+    Err(e) if e.code() == Some(sqlstate::UNIQUE_VIOLATION) => { /* already there */ }
+    Err(e) if e.is_retryable() => { /* serialization failure or deadlock: run it again */ }
+    other => { other?; }
+}
+```
+
+`is_constraint_violation()` covers every integrity constraint, `is_cancelled()` a statement stopped
+by a cancel request, and `is_connection_error()` a connection that can no longer be used.
 
 ## Notifications (LISTEN/NOTIFY)
 
@@ -143,6 +202,26 @@ let mut conn = pool.get()?;            // blocks if the pool is saturated
 let n = conn.query("SELECT count(*) FROM users")?.rows.len();
 // `conn` returns to the pool on drop.
 ```
+
+A connection comes back clean: one left inside a transaction is rolled back, its session settings
+and `LISTEN` subscriptions are reset, and a broken one is dropped. `PoolOptions` sets the rest:
+
+```rust
+use std::time::Duration;
+use nusadb::PoolOptions;
+
+let pool = Pool::with_options(
+    config,
+    PoolOptions::new(16)
+        .acquire_timeout(Some(Duration::from_secs(5)))   // default 30 s; then Error::Pool
+        .idle_timeout(Some(Duration::from_secs(600)))
+        .max_lifetime(Some(Duration::from_secs(3600)))
+        .test_on_checkout(true),                         // one round trip per checkout
+);
+```
+
+`PooledConnection::discard()` drops a connection instead of returning it. `AsyncPool` takes the same
+options.
 
 ## ORM / query builder
 
@@ -291,8 +370,9 @@ source, an `AsyncWrite` sink) with the `async` feature.
 ## Status & roadmap
 
 Supported today: trust + SCRAM auth, **TLS 1.3** (feature `tls`), simple & extended
-(parameterized/prepared) queries, all value types, transactions (`BEGIN`/`COMMIT`/`ROLLBACK`),
-connection pooling, cancellation, **`COPY` FROM/TO** (bulk load/export, sync **and** async), the ORM
+(parameterized/prepared) queries, a per-connection statement cache, streamed results, all value
+types, transactions (closure or guard, isolation levels, savepoints), SQLSTATE error helpers,
+connection pooling with timeouts and cleanup on return, cancellation, **`COPY` FROM/TO** (bulk load/export, sync **and** async), the ORM
 builders, and a full **async** API on Tokio (features `async` / `async-tls`).
 
 Not yet: binary result formats (text is used throughout — lossless for every type). An additive
@@ -300,11 +380,11 @@ follow-up; it does not change the surface above.
 
 ## Testing
 
+The integration tests boot a real `nusadb-server`. Point them at one with `NUSADB_SERVER_BIN`; without
+it they skip cleanly.
+
 ```bash
-cargo build -p nusadb-server                    # from the repo root, build the server the tests boot
-cd drivers/rust
-cargo test                                      # sync tests (skip cleanly if the binary is absent)
-cargo test --features "async tls"               # also run the async + TLS-config tests
+NUSADB_SERVER_BIN=/path/to/nusadb-server cargo test --all-features
 ```
 
 ## License

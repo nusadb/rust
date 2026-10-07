@@ -164,6 +164,31 @@ pub enum TypeTag {
     Vector,
 }
 
+/// Where a connection's transaction stands, as the server reports after every statement
+/// (`ReadyForQuery`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransactionStatus {
+    /// Not in a transaction.
+    #[default]
+    Idle,
+    /// Inside an open transaction.
+    InTransaction,
+    /// Inside a transaction that failed; only `ROLLBACK` (or `ROLLBACK TO SAVEPOINT`) is accepted.
+    Failed,
+}
+
+impl TransactionStatus {
+    /// The status a `ReadyForQuery` payload reports, if it carries one the driver knows.
+    pub(crate) fn from_ready(payload: &[u8]) -> Option<Self> {
+        match payload.first()? {
+            b'I' => Some(Self::Idle),
+            b'T' => Some(Self::InTransaction),
+            b'E' => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
 impl TypeTag {
     /// The wire tag byte (§9.2).
     #[must_use]

@@ -14,14 +14,16 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
 
 use crate::connection::{
-    bind_frame, copy_count, decode_error, decode_notification, describe_portal, execute_portal,
-    param_tags, parse_frame, quote_identifier, quote_literal, CancelHandle, Config, Notification,
-    Prepared, QueryResult, ResultAccumulator,
+    bind_frame, close_statement, copy_count, decode_error, decode_notification, describe_portal,
+    execute_portal, param_tags, parse_frame, quote_identifier, quote_literal, CancelHandle, Config,
+    Notification, Prepared, QueryResult, ResultAccumulator, Row, StreamState, StreamStep,
+    STATEMENT_CACHE_SIZE,
 };
 use crate::error::{Error, Result};
+use crate::pool::PoolOptions;
 use crate::protocol::{
-    auth, backend, frontend, Frame, Reader, Writer, HEADER_LEN, MAX_FRAME_LEN, PROTOCOL_MAGIC,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, SCRAM_MECHANISM,
+    auth, backend, frontend, Frame, Reader, TransactionStatus, TypeTag, Writer, HEADER_LEN,
+    MAX_FRAME_LEN, PROTOCOL_MAGIC, PROTOCOL_MAJOR, PROTOCOL_MINOR, SCRAM_MECHANISM,
 };
 use crate::scram::Scram;
 use crate::value::ToSql;
@@ -117,7 +119,17 @@ pub struct AsyncConnection {
     stmt_counter: u64,
     /// The SQL and parameter type tags each named statement was last parsed with.
     parsed: std::collections::HashMap<String, (String, Vec<u8>)>,
+    /// Statements [`AsyncConnection::prepare_cached`] keeps, by SQL, oldest first.
+    stmt_cache: std::collections::HashMap<String, Prepared>,
+    stmt_cache_order: VecDeque<String>,
+    /// A row stream was dropped before its end: the exchange still needs a `Sync`, sent before
+    /// the next message.
+    unsettled: bool,
     notifications: VecDeque<Notification>,
+    /// The transaction status the last `ReadyForQuery` reported.
+    txn_status: TransactionStatus,
+    /// Set when reading or writing the socket failed: the connection's state is unknown.
+    broken: bool,
 }
 
 impl AsyncConnection {
@@ -150,21 +162,55 @@ impl AsyncConnection {
             backend_secret: 0,
             stmt_counter: 0,
             parsed: std::collections::HashMap::new(),
+            stmt_cache: std::collections::HashMap::new(),
+            stmt_cache_order: VecDeque::new(),
+            unsettled: false,
             notifications: VecDeque::new(),
+            txn_status: TransactionStatus::Idle,
+            broken: false,
         };
         conn.handshake(config).await?;
         Ok(conn)
     }
 
     async fn send(&mut self, frames: &[u8]) -> Result<()> {
-        write_frames(self.stream.get_mut(), frames).await
+        if self.unsettled {
+            self.unsettled = false;
+            self.sync_and_drain().await?;
+        }
+        self.write(frames).await
+    }
+
+    async fn write(&mut self, frames: &[u8]) -> Result<()> {
+        self.begin_io()?;
+        let sent = write_frames(self.stream.get_mut(), frames).await;
+        self.broken = sent.is_err();
+        sent
+    }
+
+    /// Mark the connection broken for the length of one read or write, so a call cancelled part
+    /// way through (its future dropped by a timeout or `select!`) leaves it broken rather than
+    /// out of step with the server.
+    fn begin_io(&mut self) -> Result<()> {
+        if self.broken {
+            return Err(broken_connection());
+        }
+        self.broken = true;
+        Ok(())
     }
 
     /// Read one frame, transparently buffering asynchronous `NotificationResponse` frames (see the
     /// sync [`Connection::notifications`](crate::Connection::notifications) for the rationale).
     async fn recv(&mut self) -> Result<Frame> {
         loop {
+            self.begin_io()?;
             let frame = read_frame(&mut self.stream).await?;
+            self.broken = false;
+            if frame.kind == backend::READY {
+                if let Some(status) = TransactionStatus::from_ready(&frame.payload) {
+                    self.txn_status = status;
+                }
+            }
             if frame.kind == backend::NOTIFICATION_RESPONSE {
                 self.notifications.push_back(decode_notification(&frame)?);
                 continue;
@@ -266,7 +312,11 @@ impl AsyncConnection {
         let mut acc = ResultAccumulator::new();
         loop {
             let frame = self.recv().await?;
-            if let Some(result) = acc.push(&frame)? {
+            // Anything but the server's own error leaves the rest of the response unread.
+            let pushed = acc
+                .push(&frame)
+                .inspect_err(|e| self.broken |= !matches!(e, Error::Server { .. }))?;
+            if let Some(result) = pushed {
                 return Ok(result);
             }
         }
@@ -331,7 +381,107 @@ impl AsyncConnection {
         batch.extend_from_slice(&execute_portal("", 0));
         batch.extend_from_slice(&Writer::new().frame(frontend::SYNC));
         self.send(&batch).await?;
-        self.collect().await
+        // A failed exchange may have failed at the Parse: forget it, so the next use parses again.
+        self.collect()
+            .await
+            .inspect_err(|_| _ = self.parsed.remove(stmt.name()))
+    }
+
+    /// Free a prepared statement on the server. Using it afterwards on this connection prepares it
+    /// again.
+    ///
+    /// # Errors
+    /// A server or I/O error.
+    pub async fn close_prepared(&mut self, stmt: &Prepared) -> Result<()> {
+        self.parsed.remove(stmt.name());
+        if self
+            .stmt_cache
+            .get(stmt.sql())
+            .is_some_and(|c| c.name() == stmt.name())
+        {
+            self.stmt_cache.remove(stmt.sql());
+            self.stmt_cache_order.retain(|sql| sql != stmt.sql());
+        }
+        let mut batch = close_statement(stmt.name());
+        batch.extend_from_slice(&Writer::new().frame(frontend::SYNC));
+        self.send(&batch).await?;
+        self.collect().await.map(|_| ())
+    }
+
+    /// [`Self::prepare`], reusing the statement this connection already prepared for the same SQL.
+    /// Up to [`STATEMENT_CACHE_SIZE`] statements are kept; past that the oldest is closed.
+    ///
+    /// # Errors
+    /// A server or I/O error.
+    pub async fn prepare_cached(&mut self, sql: &str) -> Result<Prepared> {
+        if let Some(stmt) = self.stmt_cache.get(sql) {
+            return Ok(stmt.clone());
+        }
+        let stmt = self.prepare(sql).await?;
+        self.stmt_cache.insert(sql.to_owned(), stmt.clone());
+        self.stmt_cache_order.push_back(sql.to_owned());
+        while self.stmt_cache_order.len() > STATEMENT_CACHE_SIZE {
+            if let Some(oldest) = self.stmt_cache_order.pop_front() {
+                if let Some(evicted) = self.stmt_cache.remove(&oldest) {
+                    // The new statement is ready either way; a failed close only leaves the old
+                    // one allocated on the server (and marks the connection broken on I/O).
+                    let _ = self.close_prepared(&evicted).await;
+                }
+            }
+        }
+        Ok(stmt)
+    }
+
+    /// Run a query and read its rows a batch at a time (1024 rows per round trip), so a result of
+    /// any size is never held whole. The connection is busy until the stream ends or is dropped.
+    ///
+    /// # Errors
+    /// A server or I/O error while starting the query; errors while reading come from the stream.
+    pub async fn query_stream(
+        &mut self,
+        sql: &str,
+        params: &[&dyn ToSql],
+    ) -> Result<AsyncRowStream<'_>> {
+        self.query_stream_with(sql, params, 1024).await
+    }
+
+    /// [`Self::query_stream`] reading `batch_rows` rows per round trip (at least 1).
+    ///
+    /// # Errors
+    /// As [`Self::query_stream`].
+    pub async fn query_stream_with(
+        &mut self,
+        sql: &str,
+        params: &[&dyn ToSql],
+        batch_rows: u32,
+    ) -> Result<AsyncRowStream<'_>> {
+        let encoded: Vec<Option<Vec<u8>>> = params
+            .iter()
+            .map(|p| p.try_to_sql_text())
+            .collect::<Result<_>>()?;
+        let batch_rows = batch_rows.max(1);
+        let mut batch = parse_frame("", sql, &param_tags(params));
+        batch.extend_from_slice(&bind_frame("", "", &encoded));
+        batch.extend_from_slice(&describe_portal(""));
+        batch.extend_from_slice(&execute_portal("", batch_rows));
+        self.send(&batch).await?;
+        let mut stream = AsyncRowStream {
+            conn: self,
+            state: StreamState::new(),
+            batch: batch_rows,
+        };
+        stream.fetch(false).await?;
+        Ok(stream)
+    }
+
+    /// End an extended-query exchange: `Sync`, then read through `ReadyForQuery`.
+    async fn sync_and_drain(&mut self) -> Result<()> {
+        self.write(&Writer::new().frame(frontend::SYNC)).await?;
+        loop {
+            if self.recv().await?.kind == backend::READY {
+                return Ok(());
+            }
+        }
     }
 
     /// Run a statement and return its affected/returned row count.
@@ -345,8 +495,12 @@ impl AsyncConnection {
     }
 
     /// Commit the open transaction (`COMMIT`).
+    ///
+    /// # Errors
+    /// [`Error::TransactionRolledBack`] when a statement in it had failed, so the server rolled
+    /// it back instead of committing (its work is gone); otherwise a server or I/O error.
     pub async fn commit(&mut self) -> Result<()> {
-        self.query("COMMIT").await.map(|_| ())
+        crate::transaction::committed(&self.query("COMMIT").await?.tag)
     }
 
     /// Roll back the open transaction (`ROLLBACK`).
@@ -421,14 +575,21 @@ impl AsyncConnection {
         if let Some(note) = self.notifications.pop_front() {
             return Ok(Some(note));
         }
-        let read = read_frame(&mut self.stream);
-        let frame = match timeout {
-            Some(dur) => match tokio::time::timeout(dur, read).await {
-                Ok(res) => res?,
+        // Wait for the first byte without consuming any, so a timeout never cuts a frame in half.
+        if let Some(dur) = timeout {
+            use tokio::io::AsyncBufReadExt as _;
+            match tokio::time::timeout(dur, self.stream.fill_buf()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    self.broken = true;
+                    return Err(e.into());
+                }
                 Err(_) => return Ok(None),
-            },
-            None => read.await?,
-        };
+            }
+        }
+        self.begin_io()?;
+        let frame = read_frame(&mut self.stream).await?;
+        self.broken = false;
         if frame.kind == backend::NOTIFICATION_RESPONSE {
             Ok(Some(decode_notification(&frame)?))
         } else {
@@ -576,10 +737,115 @@ impl AsyncConnection {
         CancelHandle::new(&self.cancel_target, self.backend_pid, self.backend_secret)
     }
 
+    /// Where this connection's transaction stands, as of the last statement it ran.
+    #[must_use]
+    pub fn transaction_status(&self) -> TransactionStatus {
+        self.txn_status
+    }
+
+    /// Whether this connection is inside a transaction (open or failed).
+    #[must_use]
+    pub fn in_transaction(&self) -> bool {
+        self.txn_status != TransactionStatus::Idle
+    }
+
+    /// Whether reading or writing the socket has failed, the server's reply could not be read, or
+    /// a call was cancelled part way through. A broken connection's state is unknown; drop it
+    /// rather than reuse it.
+    #[must_use]
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+
     /// Politely close the connection (`Terminate`).
     pub async fn close(mut self) {
-        let _ = self.send(&Writer::new().frame(frontend::TERMINATE)).await;
+        if !self.broken {
+            let _ = self.send(&Writer::new().frame(frontend::TERMINATE)).await;
+        }
     }
+}
+
+/// The rows of a query, read a batch at a time (see [`AsyncConnection::query_stream`]). Call
+/// [`Self::next`] until it returns `None`; an error ends it. Dropping it before the end is fine:
+/// the connection finishes the exchange before its next statement.
+pub struct AsyncRowStream<'c> {
+    conn: &'c mut AsyncConnection,
+    state: StreamState,
+    batch: u32,
+}
+
+impl AsyncRowStream<'_> {
+    /// The next row, `None` after the last.
+    pub async fn next(&mut self) -> Option<Result<Row>> {
+        loop {
+            if let Some(row) = self.state.buffered.pop_front() {
+                return Some(Ok(row));
+            }
+            if self.state.done || self.state.stopped {
+                return None;
+            }
+            if let Err(e) = self.fetch(true).await {
+                self.state.stopped = true;
+                return Some(Err(e));
+            }
+        }
+    }
+
+    /// The result's column names.
+    #[must_use]
+    pub fn columns(&self) -> &[String] {
+        &self.state.columns
+    }
+
+    /// The result's column types.
+    #[must_use]
+    pub fn column_types(&self) -> &[TypeTag] {
+        &self.state.types
+    }
+
+    /// The command tag (`SELECT n`), once every row has been read.
+    #[must_use]
+    pub fn tag(&self) -> Option<&str> {
+        self.state.tag.as_deref()
+    }
+
+    async fn fetch(&mut self, ask: bool) -> Result<()> {
+        if ask {
+            self.conn.write(&execute_portal("", self.batch)).await?;
+        }
+        loop {
+            let frame = self.conn.recv().await?;
+            match self.state.push(&frame)? {
+                StreamStep::More => {}
+                StreamStep::Suspended => return Ok(()),
+                StreamStep::Complete => {
+                    self.conn.sync_and_drain().await?;
+                    self.state.done = true;
+                    return Ok(());
+                }
+                StreamStep::Failed(error) => {
+                    self.conn.sync_and_drain().await?;
+                    self.state.done = true;
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for AsyncRowStream<'_> {
+    fn drop(&mut self) {
+        if !self.state.done {
+            self.conn.unsettled = true;
+        }
+    }
+}
+
+fn broken_connection() -> Error {
+    Error::Protocol(
+        "the connection is broken (a read or write failed or was cancelled part way); open a new one"
+            .to_owned(),
+    )
 }
 
 fn expect_auth_sub(frame: Frame, expect: u32) -> Result<String> {
@@ -628,51 +894,153 @@ async fn build_async_transport(tcp: TcpStream, config: &Config) -> Result<AsyncT
     }
 }
 
-/// An async connection pool: [`AsyncPool::get`] awaits a free connection (up to `max_size`), opening
-/// one on demand, and returns it to the pool on drop.
+/// An async connection pool: [`AsyncPool::get`] awaits a free connection (up to the pool's size,
+/// at most [`PoolOptions::acquire_timeout`]), opening one on demand, and returns it to the pool on
+/// drop. A returned connection is cleaned before its next use: one left inside a transaction is
+/// rolled back, and with [`PoolOptions::reset_on_return`] its session is reset; a broken one, or one
+/// past [`PoolOptions::idle_timeout`] or [`PoolOptions::max_lifetime`], is closed instead.
 #[derive(Clone)]
 pub struct AsyncPool {
     config: Arc<Config>,
+    options: Arc<PoolOptions>,
     sem: Arc<tokio::sync::Semaphore>,
-    idle: Arc<std::sync::Mutex<Vec<AsyncConnection>>>,
+    idle: Arc<std::sync::Mutex<Vec<AsyncIdle>>>,
+}
+
+/// An idle pooled connection, its age, and whether it must be cleaned before it is used again.
+struct AsyncIdle {
+    conn: AsyncConnection,
+    opened: std::time::Instant,
+    since: std::time::Instant,
+    dirty: bool,
 }
 
 impl AsyncPool {
-    /// Create a pool of up to `max_size` connections (created lazily). `max_size` is clamped to >= 1.
+    /// Create a pool of up to `max_size` connections (created lazily) with the default
+    /// [`PoolOptions`]. `max_size` is clamped to >= 1.
     pub fn new(config: Config, max_size: usize) -> Result<Self> {
-        let max_size = max_size.max(1);
-        Ok(Self {
+        Ok(Self::with_options(config, PoolOptions::new(max_size)))
+    }
+
+    /// Create a pool with `options`.
+    #[must_use]
+    pub fn with_options(config: Config, options: PoolOptions) -> Self {
+        let max_size = options.max_size();
+        Self {
             config: Arc::new(config),
+            options: Arc::new(options),
             sem: Arc::new(tokio::sync::Semaphore::new(max_size)),
             idle: Arc::new(std::sync::Mutex::new(Vec::with_capacity(max_size))),
-        })
+        }
     }
 
     /// Check out a connection, awaiting a free slot when the pool is saturated.
+    ///
+    /// # Errors
+    /// [`Error::Pool`] when no connection frees up within the acquire timeout; a connection error
+    /// when opening a new one fails.
     pub async fn get(&self) -> Result<AsyncPooled> {
-        let permit = Arc::clone(&self.sem)
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::Pool("pool closed".to_owned()))?;
-        let pooled = self.idle.lock().ok().and_then(|mut idle| idle.pop());
-        let conn = match pooled {
-            Some(c) => c,
-            None => AsyncConnection::connect_config(&self.config).await?,
-        };
-        Ok(AsyncPooled {
-            conn: Some(conn),
-            idle: Arc::clone(&self.idle),
-            _permit: permit,
-        })
+        let acquire = Arc::clone(&self.sem).acquire_owned();
+        let permit = match self.options.acquire_timeout {
+            Some(limit) => tokio::time::timeout(limit, acquire).await.map_err(|_| {
+                Error::Pool(format!(
+                    "no connection became free within {limit:?} (pool size {})",
+                    self.options.max_size()
+                ))
+            })?,
+            None => acquire.await,
+        }
+        .map_err(|_| Error::Pool("pool closed".to_owned()))?;
+        // Close every connection that has outlived its limits, not only the ones checked out.
+        let expired: Vec<AsyncIdle> = self.idle.lock().map_or_else(
+            |_| Vec::new(),
+            |mut idle| {
+                let (old, keep) = std::mem::take(&mut *idle)
+                    .into_iter()
+                    .partition(|i| self.options.expired(i.opened, i.since));
+                *idle = keep;
+                old
+            },
+        );
+        for idle in expired {
+            idle.conn.close().await;
+        }
+        loop {
+            let next = self.idle.lock().ok().and_then(|mut idle| idle.pop());
+            let Some(idle) = next else {
+                let conn = AsyncConnection::connect_config(&self.config).await?;
+                return Ok(AsyncPooled {
+                    conn: Some(conn),
+                    opened: std::time::Instant::now(),
+                    options: Arc::clone(&self.options),
+                    idle: Arc::clone(&self.idle),
+                    _permit: permit,
+                });
+            };
+            if self.options.expired(idle.opened, idle.since) {
+                idle.conn.close().await;
+                continue;
+            }
+            let mut conn = idle.conn;
+            if idle.dirty && !clean_async(&mut conn, self.options.reset_on_return).await {
+                continue;
+            }
+            if self.options.test_on_checkout && conn.query("SELECT 1").await.is_err() {
+                continue;
+            }
+            return Ok(AsyncPooled {
+                conn: Some(conn),
+                opened: idle.opened,
+                options: Arc::clone(&self.options),
+                idle: Arc::clone(&self.idle),
+                _permit: permit,
+            });
+        }
     }
+
+    /// How many connections are idle in the pool.
+    #[must_use]
+    pub fn idle(&self) -> usize {
+        self.idle.lock().map_or(0, |idle| idle.len())
+    }
+}
+
+/// Roll back an open transaction and, when asked, reset the session. `false` when the connection
+/// could not be cleaned and must be dropped.
+async fn clean_async(conn: &mut AsyncConnection, reset: bool) -> bool {
+    if conn.unsettled {
+        conn.unsettled = false;
+        if conn.sync_and_drain().await.is_err() {
+            return false;
+        }
+    }
+    if conn.in_transaction() && conn.query("ROLLBACK").await.is_err() {
+        return false;
+    }
+    if reset && (conn.query("RESET ALL").await.is_err() || conn.query("UNLISTEN *").await.is_err())
+    {
+        return false;
+    }
+    let _ = conn.notifications();
+    true
 }
 
 /// A connection checked out of an [`AsyncPool`]; returns to the pool on drop. Derefs to
 /// [`AsyncConnection`], so call its async methods directly.
 pub struct AsyncPooled {
     conn: Option<AsyncConnection>,
-    idle: Arc<std::sync::Mutex<Vec<AsyncConnection>>>,
+    opened: std::time::Instant,
+    options: Arc<PoolOptions>,
+    idle: Arc<std::sync::Mutex<Vec<AsyncIdle>>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl AsyncPooled {
+    /// Drop this connection instead of returning it to the pool; the pool opens a fresh one when
+    /// needed.
+    pub fn discard(mut self) {
+        self.conn.take();
+    }
 }
 
 impl std::ops::Deref for AsyncPooled {
@@ -690,8 +1058,25 @@ impl std::ops::DerefMut for AsyncPooled {
 
 impl Drop for AsyncPooled {
     fn drop(&mut self) {
-        if let (Some(conn), Ok(mut idle)) = (self.conn.take(), self.idle.lock()) {
-            idle.push(conn);
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        let too_old = self
+            .options
+            .max_lifetime
+            .is_some_and(|l| self.opened.elapsed() >= l);
+        if conn.is_broken() || too_old {
+            return;
+        }
+        // Cleaning needs a round trip, which a drop cannot await: the next checkout does it.
+        let dirty = conn.in_transaction() || self.options.reset_on_return;
+        if let Ok(mut idle) = self.idle.lock() {
+            idle.push(AsyncIdle {
+                conn,
+                opened: self.opened,
+                since: std::time::Instant::now(),
+                dirty,
+            });
         }
     }
 }

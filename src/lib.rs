@@ -54,9 +54,13 @@ mod pool;
 mod protocol;
 mod scram;
 mod tls;
+mod transaction;
 mod transport;
 mod types;
 mod value;
+
+/// SQLSTATE codes the server reports.
+pub mod sqlstate;
 
 /// Query-builder ORM (`Select`/`Insert`/`Update`/`Delete`, [`orm::FromRow`]).
 pub mod orm;
@@ -66,14 +70,18 @@ pub mod orm;
 pub mod aio;
 
 #[cfg(feature = "async")]
-pub use aio::{AsyncConnection, AsyncPool, AsyncPooled};
+pub use aio::{AsyncConnection, AsyncPool, AsyncPooled, AsyncRowStream};
 
-pub use connection::{CancelHandle, Config, Connection, Notification, Prepared, QueryResult, Row};
+pub use connection::{
+    CancelHandle, Config, Connection, Notification, Prepared, QueryResult, Row, RowStream,
+    STATEMENT_CACHE_SIZE,
+};
 pub use error::{Error, Result};
 pub use orm::{Delete, FromRow, Insert, Select, Update};
-pub use pool::{Pool, PooledConnection};
-pub use protocol::TypeTag;
+pub use pool::{Pool, PoolOptions, PooledConnection};
+pub use protocol::{TransactionStatus, TypeTag};
 pub use tls::TlsConfig;
+pub use transaction::{IsolationLevel, Transaction, TransactionBuilder};
 pub use value::{FromSql, ToSql, Value};
 
 #[cfg(feature = "json")]

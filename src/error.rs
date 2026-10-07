@@ -29,6 +29,9 @@ pub enum Error {
     Conversion(String),
     /// The connection pool is exhausted or has been closed.
     Pool(String),
+    /// `COMMIT` rolled the transaction back instead, because a statement in it had failed: none of
+    /// its work was kept.
+    TransactionRolledBack(String),
 }
 
 impl fmt::Display for Error {
@@ -41,7 +44,48 @@ impl fmt::Display for Error {
             Self::Config(m) => write!(f, "config error: {m}"),
             Self::Conversion(m) => write!(f, "conversion error: {m}"),
             Self::Pool(m) => write!(f, "pool error: {m}"),
+            Self::TransactionRolledBack(m) => write!(f, "transaction rolled back: {m}"),
         }
+    }
+}
+
+impl Error {
+    /// The SQLSTATE of a server error (see [`crate::sqlstate`]), or `None` for an error the driver
+    /// raised itself. A check the driver makes on the server's behalf (starting a transaction
+    /// inside another, `25001`) is reported as the server would report it.
+    #[must_use]
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            Self::Server { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+
+    /// Whether running the whole transaction again may succeed: a serialization failure or a
+    /// deadlock (SQLSTATE class `40`).
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        self.code().is_some_and(|c| c.starts_with("40"))
+    }
+
+    /// Whether the statement broke a constraint (SQLSTATE class `23`: unique, foreign key, check,
+    /// not null).
+    #[must_use]
+    pub fn is_constraint_violation(&self) -> bool {
+        self.code().is_some_and(|c| c.starts_with("23"))
+    }
+
+    /// Whether the statement was cancelled, by a cancel request or a statement timeout.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.code() == Some(crate::sqlstate::QUERY_CANCELED)
+    }
+
+    /// Whether the error is a socket or protocol failure. A connection that hit one while talking
+    /// to the server reports [`is_broken`](crate::Connection::is_broken), and a pool drops it.
+    #[must_use]
+    pub fn is_connection_error(&self) -> bool {
+        matches!(self, Self::Io(_) | Self::Protocol(_))
     }
 }
 

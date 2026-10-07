@@ -13,7 +13,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use nusadb::orm::{Delete, Insert, Select, Update};
-use nusadb::{Config, Connection, Pool, TypeTag, Value};
+use nusadb::{
+    sqlstate, Config, Connection, Error, IsolationLevel, Pool, PoolOptions, TransactionStatus,
+    TypeTag, Value,
+};
 
 static UNIQ: AtomicU32 = AtomicU32::new(0);
 
@@ -817,7 +820,11 @@ fn cancel_stops_a_running_statement_over_plaintext_and_tls() {
     let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
     let cert = data.join("localhost-cert.pem");
     let key = data.join("localhost-key.pem");
+    // The TLS leg needs the `tls` feature.
     for tls in [false, true] {
+        if tls && !cfg!(feature = "tls") {
+            continue;
+        }
         let server = if tls {
             Server::start_with(
                 &bin,
@@ -1023,4 +1030,303 @@ fn value_types_round_trip() {
     // A finite value too large for f32 is an error, not infinity.
     let huge = conn.query("SELECT CAST(1e300 AS FLOAT8)").unwrap();
     assert!(huge.rows[0].get::<f32>(0).is_err());
+}
+
+fn text(conn: &mut Connection, sql: &str) -> String {
+    conn.query(sql).unwrap().rows[0].get(0).unwrap()
+}
+
+fn count(conn: &mut Connection, sql: &str) -> i64 {
+    conn.query(sql).unwrap().rows[0].get(0).unwrap()
+}
+
+#[test]
+fn transaction_guard_and_status() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let mut conn = Connection::connect_config(&server.config()).unwrap();
+    conn.execute("CREATE TABLE t (id INT NOT NULL, PRIMARY KEY (id))")
+        .unwrap();
+    assert_eq!(conn.transaction_status(), TransactionStatus::Idle);
+
+    // Committed.
+    let mut txn = conn.start_transaction().unwrap();
+    assert_eq!(txn.transaction_status(), TransactionStatus::InTransaction);
+    txn.execute("INSERT INTO t VALUES (1)").unwrap();
+    txn.commit().unwrap();
+    assert_eq!(conn.transaction_status(), TransactionStatus::Idle);
+
+    // Dropped without commit: rolled back.
+    {
+        let mut txn = conn.start_transaction().unwrap();
+        txn.execute("INSERT INTO t VALUES (2)").unwrap();
+    }
+    assert!(!conn.in_transaction());
+    assert_eq!(count(&mut conn, "SELECT count(*) FROM t"), 1);
+
+    // Explicit rollback.
+    let mut txn = conn.start_transaction().unwrap();
+    txn.execute("INSERT INTO t VALUES (3)").unwrap();
+    txn.rollback().unwrap();
+    assert_eq!(count(&mut conn, "SELECT count(*) FROM t"), 1);
+
+    // The isolation level reaches the server.
+    let mut txn = conn
+        .build_transaction()
+        .isolation(IsolationLevel::Serializable)
+        .begin()
+        .unwrap();
+    assert_eq!(text(&mut txn, "SHOW transaction_isolation"), "serializable");
+    txn.commit().unwrap();
+    let mut txn = conn
+        .build_transaction()
+        .isolation(IsolationLevel::RepeatableRead)
+        .begin()
+        .unwrap();
+    assert_eq!(
+        text(&mut txn, "SHOW transaction_isolation"),
+        "repeatable read"
+    );
+    drop(txn);
+
+    // A transaction cannot be started inside another.
+    conn.begin().unwrap();
+    let err = conn.start_transaction().err().unwrap();
+    assert_eq!(err.code(), Some(sqlstate::ACTIVE_SQL_TRANSACTION));
+    conn.rollback().unwrap();
+
+    // A failed transaction: the status says so, and COMMIT reports the rollback as an error.
+    let mut txn = conn.start_transaction().unwrap();
+    txn.execute("INSERT INTO t VALUES (4)").unwrap();
+    let dup = txn.execute("INSERT INTO t VALUES (1)").unwrap_err();
+    assert!(dup.is_constraint_violation(), "{dup:?}");
+    assert_eq!(dup.code(), Some(sqlstate::UNIQUE_VIOLATION));
+    assert!(!dup.is_retryable());
+    assert_eq!(txn.transaction_status(), TransactionStatus::Failed);
+    let err = txn.commit().unwrap_err();
+    assert!(matches!(err, Error::TransactionRolledBack(_)), "{err:?}");
+    assert_eq!(conn.transaction_status(), TransactionStatus::Idle);
+    assert_eq!(count(&mut conn, "SELECT count(*) FROM t"), 1);
+
+    // The closure form commits on Ok and rolls back on Err.
+    let r: nusadb::Result<()> = conn.transaction(|c| {
+        c.execute("INSERT INTO t VALUES (5)")?;
+        c.execute("INSERT INTO t VALUES (5)")?;
+        Ok(())
+    });
+    assert!(r.is_err());
+    assert_eq!(count(&mut conn, "SELECT count(*) FROM t"), 1);
+    let err = conn.query("SELECT * FROM nosuch").unwrap_err();
+    assert_eq!(err.code(), Some(sqlstate::UNDEFINED_TABLE));
+    assert!(!err.is_connection_error());
+}
+
+#[test]
+fn pool_options_and_return_cleanup() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let pool = Pool::with_options(
+        server.config(),
+        PoolOptions::new(1).acquire_timeout(Some(Duration::from_millis(300))),
+    );
+    {
+        let mut conn = pool.get().unwrap();
+        conn.execute("CREATE TABLE t (id INT NOT NULL, PRIMARY KEY (id))")
+            .unwrap();
+        // The pool is full: a second checkout waits, then times out.
+        let started = Instant::now();
+        let err = pool.get().err().unwrap();
+        assert!(matches!(err, Error::Pool(_)), "{err:?}");
+        assert!(started.elapsed() >= Duration::from_millis(300));
+
+        // Returned with a changed setting, a subscription and an open transaction.
+        conn.execute("SET search_path TO app").unwrap();
+        conn.execute("LISTEN ch").unwrap();
+        conn.begin().unwrap();
+        conn.execute("INSERT INTO public.t VALUES (1)").unwrap();
+    }
+    assert_eq!((pool.size(), pool.idle()), (1, 1));
+    {
+        let mut conn = pool.get().unwrap();
+        assert!(!conn.in_transaction());
+        assert_eq!(count(&mut conn, "SELECT count(*) FROM public.t"), 0);
+        assert_eq!(text(&mut conn, "SHOW search_path"), "\"$user\", public");
+        let mut other = Connection::connect_config(&server.config()).unwrap();
+        other.execute("NOTIFY ch").unwrap();
+        assert_eq!(count(&mut conn, "SELECT 1"), 1);
+        let note = conn
+            .poll_notification(Some(Duration::from_millis(300)))
+            .unwrap();
+        assert!(note.is_none(), "the last user's subscription was kept");
+        conn.discard();
+    }
+    assert_eq!((pool.size(), pool.idle()), (0, 0));
+
+    // A connection past its lifetime is not handed out again.
+    let pool = Pool::with_options(
+        server.config(),
+        PoolOptions::new(2).max_lifetime(Some(Duration::from_millis(100))),
+    );
+    let conn = pool.get().unwrap();
+    let first = conn.cancel_handle();
+    std::thread::sleep(Duration::from_millis(150));
+    drop(conn);
+    assert_eq!(pool.size(), 0, "expired on return");
+    let second = pool.get().unwrap().cancel_handle();
+    assert_ne!(format!("{first:?}"), format!("{second:?}"));
+
+    // Without reset_on_return the session is kept as the last user left it.
+    let pool = Pool::with_options(server.config(), PoolOptions::new(1).reset_on_return(false));
+    pool.get()
+        .unwrap()
+        .execute("SET search_path TO app")
+        .unwrap();
+    assert_eq!(text(&mut pool.get().unwrap(), "SHOW search_path"), "app");
+}
+
+#[test]
+fn statement_cache_and_close() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let mut conn = Connection::connect_config(&server.config()).unwrap();
+    let a = conn.prepare_cached("SELECT $1 + 1").unwrap();
+    let b = conn.prepare_cached("SELECT $1 + 1").unwrap();
+    assert_eq!(
+        format!("{a:?}"),
+        format!("{b:?}"),
+        "the cached statement is reused"
+    );
+    let row = &conn.query_prepared(&a, &[&41_i64]).unwrap().rows[0];
+    assert_eq!(row.get::<i64>(0).unwrap(), 42);
+
+    // Closed: freed on the server, and a later use prepares it again.
+    conn.close_prepared(&a).unwrap();
+    let c = conn.prepare_cached("SELECT $1 + 1").unwrap();
+    assert_ne!(format!("{a:?}"), format!("{c:?}"));
+    let row = &conn.query_prepared(&a, &[&1_i64]).unwrap().rows[0];
+    assert_eq!(row.get::<i64>(0).unwrap(), 2);
+
+    // Past the cache size the oldest statement is closed; it still runs when used again.
+    let first = conn.prepare_cached("SELECT 0").unwrap();
+    for i in 1..=nusadb::STATEMENT_CACHE_SIZE {
+        conn.prepare_cached(&format!("SELECT {i}")).unwrap();
+    }
+    let again = conn.prepare_cached("SELECT 0").unwrap();
+    assert_ne!(format!("{first:?}"), format!("{again:?}"), "evicted");
+    let row = &conn.query_prepared(&first, &[]).unwrap().rows[0];
+    assert_eq!(row.get::<i64>(0).unwrap(), 0);
+
+    // A failed parse is not remembered as parsed.
+    let bad = conn.prepare("SELECT $1 + 1").unwrap();
+    assert!(conn.query_prepared(&bad, &[&"not a number"]).is_err());
+    let row = &conn.query_prepared(&bad, &[&2_i64]).unwrap().rows[0];
+    assert_eq!(row.get::<i64>(0).unwrap(), 3);
+}
+
+#[test]
+fn row_stream() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let mut conn = Connection::connect_config(&server.config()).unwrap();
+    let sql = "SELECT i FROM generate_series(1, $1) AS g(i)";
+
+    let stream = conn.query_stream_with(sql, &[&5000_i64], 100).unwrap();
+    assert_eq!(stream.columns(), ["i"]);
+    assert_eq!(stream.column_types(), [TypeTag::Int]);
+    let all: Vec<i64> = stream.map(|r| r.unwrap().get(0).unwrap()).collect();
+    assert!(all.iter().copied().eq(1..=5000));
+
+    let mut stream = conn.query_stream(sql, &[&3000_i64]).unwrap();
+    let mut n = 0;
+    for row in stream.by_ref() {
+        row.unwrap();
+        n += 1;
+    }
+    assert_eq!((n, stream.tag()), (3000, Some("SELECT 3000")));
+    drop(stream);
+
+    // Dropped part way: the connection is ready for the next statement.
+    let mut stream = conn.query_stream_with(sql, &[&5000_i64], 100).unwrap();
+    let first: i64 = stream.next().unwrap().unwrap().get(0).unwrap();
+    assert_eq!(first, 1);
+    drop(stream);
+    assert_eq!(count(&mut conn, "SELECT 7"), 7);
+    assert_eq!(conn.transaction_status(), TransactionStatus::Idle);
+
+    // Inside a transaction, a dropped stream leaves the transaction open.
+    conn.begin().unwrap();
+    let mut stream = conn.query_stream_with(sql, &[&500_i64], 10).unwrap();
+    stream.next().unwrap().unwrap();
+    drop(stream);
+    assert!(conn.in_transaction());
+    conn.rollback().unwrap();
+
+    // A statement without rows, and one that fails.
+    conn.execute("CREATE TABLE t (a INT)").unwrap();
+    let mut stream = conn
+        .query_stream("INSERT INTO t VALUES ($1), ($2)", &[&1_i64, &2_i64])
+        .unwrap();
+    assert!(stream.next().is_none());
+    assert_eq!(stream.tag(), Some("INSERT 2"));
+    drop(stream);
+    let err = conn
+        .query_stream("SELECT * FROM nosuch", &[])
+        .err()
+        .unwrap();
+    assert_eq!(err.code(), Some(sqlstate::UNDEFINED_TABLE));
+    assert_eq!(count(&mut conn, "SELECT count(*) FROM t"), 2);
+}
+
+#[test]
+fn idle_timeout_closes_every_expired_connection() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let pool = Pool::with_options(
+        server.config(),
+        PoolOptions::new(2).idle_timeout(Some(Duration::from_millis(150))),
+    );
+    let old = pool.get().unwrap();
+    let fresh = pool.get().unwrap();
+    drop(old);
+    std::thread::sleep(Duration::from_millis(200));
+    drop(fresh);
+    assert_eq!((pool.size(), pool.idle()), (2, 2));
+    let _conn = pool.get().unwrap();
+    assert_eq!(
+        (pool.size(), pool.idle()),
+        (1, 0),
+        "the expired connection under the fresh one is closed"
+    );
+}
+
+#[test]
+fn notification_poll_timeout_keeps_the_connection() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let mut conn = Connection::connect_config(&server.config()).unwrap();
+    conn.listen("ch").unwrap();
+    assert!(conn
+        .poll_notification(Some(Duration::from_millis(50)))
+        .unwrap()
+        .is_none());
+    assert!(!conn.is_broken());
+    assert_eq!(count(&mut conn, "SELECT 5"), 5);
 }
