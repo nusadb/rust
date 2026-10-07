@@ -174,6 +174,15 @@ pub trait ToSql {
     fn type_tag(&self) -> TypeTag {
         TypeTag::Unknown
     }
+
+    /// [`to_sql_text`](Self::to_sql_text) for a value whose rendering can fail. The driver binds
+    /// parameters through this, so a value that cannot be rendered is an error, never a `NULL`.
+    ///
+    /// # Errors
+    /// [`Error::Conversion`] when the value cannot be rendered.
+    fn try_to_sql_text(&self) -> Result<Option<Vec<u8>>> {
+        Ok(self.to_sql_text())
+    }
 }
 
 macro_rules! to_sql_display {
@@ -243,6 +252,9 @@ impl<T: ToSql> ToSql for Option<T> {
     fn to_sql_text(&self) -> Option<Vec<u8>> {
         self.as_ref().and_then(ToSql::to_sql_text)
     }
+    fn try_to_sql_text(&self) -> Result<Option<Vec<u8>>> {
+        self.as_ref().map_or(Ok(None), ToSql::try_to_sql_text)
+    }
     fn type_tag(&self) -> TypeTag {
         self.as_ref().map_or(TypeTag::Unknown, ToSql::type_tag)
     }
@@ -271,6 +283,9 @@ impl ToSql for Vec<u8> {
 impl<T: ToSql + ?Sized> ToSql for &T {
     fn to_sql_text(&self) -> Option<Vec<u8>> {
         (**self).to_sql_text()
+    }
+    fn try_to_sql_text(&self) -> Result<Option<Vec<u8>>> {
+        (**self).try_to_sql_text()
     }
     fn type_tag(&self) -> TypeTag {
         (**self).type_tag()
@@ -424,6 +439,12 @@ impl FromSql for bool {
     fn from_sql(value: &Value) -> Result<Self> {
         match value {
             Value::Bool(b) => Ok(*b),
+            // An array element or a text column holding a boolean's text form.
+            Value::Text(s) => match s.as_str() {
+                "true" | "t" | "T" | "TRUE" => Ok(true),
+                "false" | "f" | "F" | "FALSE" => Ok(false),
+                _ => Err(Error::Conversion(format!("cannot read {s:?} as bool"))),
+            },
             other => Err(Error::Conversion(format!("cannot read {other:?} as bool"))),
         }
     }

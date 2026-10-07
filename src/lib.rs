@@ -55,6 +55,7 @@ mod protocol;
 mod scram;
 mod tls;
 mod transport;
+mod types;
 mod value;
 
 /// Query-builder ORM (`Select`/`Insert`/`Update`/`Delete`, [`orm::FromRow`]).
@@ -74,6 +75,9 @@ pub use pool::{Pool, PooledConnection};
 pub use protocol::TypeTag;
 pub use tls::TlsConfig;
 pub use value::{FromSql, ToSql, Value};
+
+#[cfg(feature = "json")]
+pub use types::Json;
 
 /// Open a connection from a `nusadb://[user[:password]@]host[:port]/database` URL.
 ///

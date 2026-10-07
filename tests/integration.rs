@@ -864,3 +864,163 @@ fn cancel_stops_a_running_statement_over_plaintext_and_tls() {
         );
     }
 }
+
+/// Each type round-trips through a typed parameter and back through `FromSql`: the narrower
+/// integers and `f32`, arrays, and with their features dates and times, UUIDs, JSON and decimals.
+#[test]
+fn value_types_round_trip() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found; run `cargo build -p nusadb-server` first");
+        return;
+    };
+    let server = Server::start(&bin);
+    let mut conn = Connection::connect_config(&server.config()).expect("connect");
+
+    conn.execute("CREATE TABLE nums (s SMALLINT, i INT, r REAL)")
+        .unwrap();
+    conn.query_params(
+        "INSERT INTO nums VALUES ($1, $2, $3)",
+        &[&-7_i16, &2_000_000_i32, &1.5_f32],
+    )
+    .unwrap();
+    let row = &conn.query("SELECT s, i, r FROM nums").unwrap().rows[0];
+    assert_eq!(row.get::<i16>(0).unwrap(), -7);
+    assert_eq!(row.get::<i32>(1).unwrap(), 2_000_000);
+    assert!((row.get::<f32>(2).unwrap() - 1.5).abs() < f32::EPSILON);
+    // A value that does not fit the asked-for type is an error, not a wrapped number.
+    assert!(row.get::<i16>(1).is_err());
+
+    conn.execute("CREATE TABLE arr (n INT[], t TEXT[], b BOOL[])")
+        .unwrap();
+    conn.query_params(
+        "INSERT INTO arr VALUES ($1, $2, $3)",
+        &[
+            &vec![1_i64, 2, 3],
+            &vec!["a b", "c,d", "x\"y"],
+            &vec![true, false],
+        ],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO arr VALUES (ARRAY[4, NULL], ARRAY['z'], ARRAY[true])")
+        .unwrap();
+    let rows = conn
+        .query("SELECT n, t, b FROM arr ORDER BY n")
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0].get::<Vec<i64>>(0).unwrap(), vec![1, 2, 3]);
+    assert_eq!(
+        rows[0].get::<Vec<String>>(1).unwrap(),
+        vec!["a b".to_owned(), "c,d".to_owned(), "x\"y".to_owned()]
+    );
+    assert_eq!(rows[0].get::<Vec<bool>>(2).unwrap(), vec![true, false]);
+    assert_eq!(
+        rows[1].get::<Vec<Option<i32>>>(0).unwrap(),
+        vec![Some(4), None]
+    );
+    assert!(
+        rows[1].get::<Vec<i32>>(0).is_err(),
+        "a NULL element needs Option"
+    );
+
+    #[cfg(all(
+        feature = "chrono",
+        feature = "uuid",
+        feature = "json",
+        feature = "decimal"
+    ))]
+    {
+        use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+        use std::str::FromStr;
+
+        conn.execute(
+            "CREATE TABLE typed (d DATE, t TIME, ts TIMESTAMP, tz TIMESTAMPTZ, u UUID, j JSON, \
+             amount NUMERIC(20, 6))",
+        )
+        .unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 10, 7).unwrap();
+        let time = NaiveTime::from_hms_micro_opt(13, 45, 30, 123_456).unwrap();
+        let stamp = NaiveDateTime::new(date, time);
+        let zoned: DateTime<FixedOffset> =
+            DateTime::parse_from_rfc3339("2026-10-07T13:45:30.25+07:00").unwrap();
+        let id = uuid::Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap();
+        let doc = serde_json::json!({"a": [1, 2.5, "x"], "ok": true});
+        let amount = rust_decimal::Decimal::from_str("12345.678901").unwrap();
+        conn.query_params(
+            "INSERT INTO typed VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[&date, &time, &stamp, &zoned, &id, &doc, &amount],
+        )
+        .unwrap();
+        let row = &conn
+            .query("SELECT d, t, ts, tz, u, j, amount FROM typed")
+            .unwrap()
+            .rows[0];
+        assert_eq!(row.get::<NaiveDate>(0).unwrap(), date);
+        assert_eq!(row.get::<NaiveTime>(1).unwrap(), time);
+        assert_eq!(row.get::<NaiveDateTime>(2).unwrap(), stamp);
+        assert_eq!(row.get::<DateTime<FixedOffset>>(3).unwrap(), zoned);
+        assert_eq!(
+            row.get::<DateTime<Utc>>(3).unwrap(),
+            zoned.with_timezone(&Utc)
+        );
+        assert_eq!(row.get::<uuid::Uuid>(4).unwrap(), id);
+        assert_eq!(row.get::<serde_json::Value>(5).unwrap(), doc);
+        assert_eq!(row.get::<rust_decimal::Decimal>(6).unwrap(), amount);
+
+        // Any serde type through `Json<T>`, and a typed comparison in a WHERE clause.
+        #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+        struct Doc {
+            a: Vec<serde_json::Value>,
+            ok: bool,
+        }
+        let found = conn
+            .query_params("SELECT j FROM typed WHERE d = $1 AND u = $2", &[&date, &id])
+            .unwrap();
+        let nusadb::Json(read) = found.rows[0].get::<nusadb::Json<Doc>>(0).unwrap();
+        assert!(read.ok);
+        assert_eq!(read.a.len(), 3);
+
+        // An offset with seconds keeps the exact instant.
+        let odd = FixedOffset::west_opt(3 * 3600 + 30 * 60 + 15)
+            .unwrap()
+            .with_ymd_and_hms(2026, 10, 7, 1, 2, 3)
+            .unwrap();
+        conn.execute("CREATE TABLE instants (tz TIMESTAMPTZ)")
+            .unwrap();
+        conn.query_params("INSERT INTO instants VALUES ($1)", &[&odd])
+            .unwrap();
+        let back = conn.query("SELECT tz FROM instants").unwrap().rows[0]
+            .get::<DateTime<Utc>>(0)
+            .unwrap();
+        assert_eq!(back, odd.with_timezone(&Utc));
+
+        // A year past 9999 reads back.
+        let far = NaiveDate::from_ymd_opt(10_000, 1, 2).unwrap();
+        conn.query_params("INSERT INTO typed (d) VALUES ($1)", &[&far])
+            .unwrap();
+        let far_back = conn
+            .query("SELECT d FROM typed WHERE d > DATE '9999-12-31'")
+            .unwrap()
+            .rows[0]
+            .get::<NaiveDate>(0)
+            .unwrap();
+        assert_eq!(far_back, far);
+
+        // A value that cannot be serialized is an error, never a NULL.
+        let unserializable = nusadb::Json(std::collections::HashMap::from([((1, 2), 3)]));
+        let before = conn.query("SELECT count(*) FROM typed").unwrap().rows[0]
+            .get::<i64>(0)
+            .unwrap();
+        let err = conn
+            .query_params("INSERT INTO typed (j) VALUES ($1)", &[&unserializable])
+            .unwrap_err();
+        assert!(err.to_string().contains("JSON"), "{err}");
+        let after = conn.query("SELECT count(*) FROM typed").unwrap().rows[0]
+            .get::<i64>(0)
+            .unwrap();
+        assert_eq!(before, after);
+    }
+
+    // A finite value too large for f32 is an error, not infinity.
+    let huge = conn.query("SELECT CAST(1e300 AS FLOAT8)").unwrap();
+    assert!(huge.rows[0].get::<f32>(0).is_err());
+}

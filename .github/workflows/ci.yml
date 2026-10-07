@@ -31,7 +31,7 @@ jobs:
       # the crate advertises rather than only the default (empty) feature set.
       - name: Clippy
         run: |
-          for features in "" "tls" "async" "async-tls"; do
+          for features in "" "tls" "async" "async-tls" "chrono" "uuid" "json" "decimal"; do
             echo "::group::clippy --features '${features}'"
             cargo clippy --all-targets --no-default-features --features "${features}" -- -D warnings
             echo "::endgroup::"
@@ -55,7 +55,7 @@ jobs:
 
       - name: Build (all feature combinations)
         run: |
-          for features in "" "tls" "async" "async-tls"; do
+          for features in "" "tls" "async" "async-tls" "chrono" "uuid" "json" "decimal"; do
             echo "::group::build --features '${features}'"
             cargo build --no-default-features --features "${features}"
             echo "::endgroup::"

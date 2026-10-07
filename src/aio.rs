@@ -281,7 +281,10 @@ impl AsyncConnection {
 
     /// Run a query with positional `$1..$n` parameters (extended protocol, one-shot unnamed statement).
     pub async fn query_params(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<QueryResult> {
-        let encoded: Vec<Option<Vec<u8>>> = params.iter().map(|p| p.to_sql_text()).collect();
+        let encoded: Vec<Option<Vec<u8>>> = params
+            .iter()
+            .map(|p| p.try_to_sql_text())
+            .collect::<Result<_>>()?;
         let mut batch = parse_frame("", sql, &param_tags(params));
         batch.extend_from_slice(&bind_frame("", "", &encoded));
         batch.extend_from_slice(&describe_portal(""));
@@ -310,7 +313,10 @@ impl AsyncConnection {
         stmt: &Prepared,
         params: &[&dyn ToSql],
     ) -> Result<QueryResult> {
-        let encoded: Vec<Option<Vec<u8>>> = params.iter().map(|p| p.to_sql_text()).collect();
+        let encoded: Vec<Option<Vec<u8>>> = params
+            .iter()
+            .map(|p| p.try_to_sql_text())
+            .collect::<Result<_>>()?;
         // Parse again under the same name when these parameters declare different types.
         // Compared with the SQL too: a statement prepared on another connection under the same
         // name is parsed here rather than run as this connection's own.

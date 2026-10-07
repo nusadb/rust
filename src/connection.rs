@@ -454,7 +454,10 @@ impl Connection {
 
     /// Run a query with positional `$1..$n` parameters (extended protocol; one-shot unnamed statement).
     pub fn query_params(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<QueryResult> {
-        let encoded: Vec<Option<Vec<u8>>> = params.iter().map(|p| p.to_sql_text()).collect();
+        let encoded: Vec<Option<Vec<u8>>> = params
+            .iter()
+            .map(|p| p.try_to_sql_text())
+            .collect::<Result<_>>()?;
         self.send(&parse_frame("", sql, &param_tags(params)))?;
         self.send(&bind_frame("", "", &encoded))?;
         self.send(&describe_portal(""))?;
@@ -483,7 +486,10 @@ impl Connection {
         stmt: &Prepared,
         params: &[&dyn ToSql],
     ) -> Result<QueryResult> {
-        let encoded: Vec<Option<Vec<u8>>> = params.iter().map(|p| p.to_sql_text()).collect();
+        let encoded: Vec<Option<Vec<u8>>> = params
+            .iter()
+            .map(|p| p.try_to_sql_text())
+            .collect::<Result<_>>()?;
         // The statement's parameter types are declared when it is parsed; parse it again under the
         // same name when these parameters declare different ones.
         // Compared with the SQL too: a statement prepared on another connection under the same

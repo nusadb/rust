@@ -32,6 +32,10 @@ nusadb = "0.1"                                            # sync, plaintext (def
 | `tls` | sync TLS 1.3 (rustls / `ring`) |
 | `async` | async API on Tokio (`AsyncConnection`, `AsyncPool`) |
 | `async-tls` | async + TLS (`async` + `tls` + tokio-rustls) |
+| `chrono` | `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ` as `chrono` types |
+| `uuid` | `UUID` as `uuid::Uuid` |
+| `json` | `JSON` as `serde_json::Value`, or any serde type through `nusadb::Json<T>` |
+| `decimal` | `NUMERIC` as `rust_decimal::Decimal` |
 
 ## Quick start
 
@@ -68,12 +72,23 @@ Results decode to native Rust via the protocol-1.1 typed column metadata:
 | NusaDB type | `Value` variant | read via `row.get::<T>()` |
 | --- | --- | --- |
 | `BOOL` | `Value::Bool` | `bool` |
-| `INT` | `Value::Int` | `i64` |
-| `FLOAT` | `Value::Float` | `f64` |
-| `NUMERIC` | `Value::Numeric` | `String` / `f64` |
+| `INT` | `Value::Int` | `i64`, `i32`, `i16`, `i8`, `u64`, `u32`, `u16`, `u8` (range-checked) |
+| `FLOAT` | `Value::Float` | `f64`, `f32` (range-checked) |
+| `NUMERIC` | `Value::Numeric` | `String`, `f64`; `rust_decimal::Decimal` with `decimal` |
 | `TEXT` | `Value::Text` | `String` |
 | `BYTES` | `Value::Bytes` | `Vec<u8>` |
-| `DATE`/`TIME`/`TIMESTAMP(TZ)`/`INTERVAL`/`UUID`/`JSON`/`ARRAY`/`VECTOR` | `Value::Typed { tag, text }` | `String` |
+| `DATE` | `Value::Typed { tag, text }` | `String`; `chrono::NaiveDate` with `chrono` |
+| `TIME` | `Value::Typed { tag, text }` | `String`; `chrono::NaiveTime` with `chrono` |
+| `TIMESTAMP` | `Value::Typed { tag, text }` | `String`; `chrono::NaiveDateTime` with `chrono` |
+| `TIMESTAMPTZ` | `Value::Typed { tag, text }` | `String`; `chrono::DateTime<Utc>` / `DateTime<FixedOffset>` with `chrono` |
+| `UUID` | `Value::Typed { tag, text }` | `String`; `uuid::Uuid` with `uuid` |
+| `JSON` | `Value::Typed { tag, text }` | `String`; `serde_json::Value` / `nusadb::Json<T>` with `json` |
+| `ARRAY` | `Value::Typed { tag, text }` | `String`, `Vec<T>`, `Vec<Option<T>>` for `i64`, `i32`, `i16`, `f64`, `f32`, `bool`, `String` |
+| `INTERVAL`/`VECTOR` | `Value::Typed { tag, text }` | `String` |
+
+Parameters declare their type, so the server binds each as exactly that type: a `&str` binds as
+`TEXT` even when it looks like a number. The same Rust types work as parameters. Times carry
+microsecond precision; a `TIMESTAMPTZ` is sent as UTC and keeps its exact instant.
 
 `result.column_types` exposes each column's `TypeTag` (like JDBC `getColumnTypeName`).
 

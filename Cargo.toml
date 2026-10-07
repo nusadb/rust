@@ -13,6 +13,8 @@ edition = "2021"
 # 1.85 is the floor the dependency tree imposes: rustls pulls in `zeroize` 1.9, which is an
 # edition-2024 crate and so needs a 1.85+ toolchain to even parse.
 rust-version = "1.85"
+# Pick dependency versions that still build on `rust-version` when resolving.
+resolver = "3"
 description = "Fast, stable native Rust driver and ORM for NusaDB (Nusa Wire Protocol 1.1)."
 license = "Apache-2.0"
 repository = "https://github.com/nusadb/rust"
@@ -30,6 +32,14 @@ tls = ["dep:rustls", "dep:rustls-pemfile", "dep:webpki-roots"]
 async = ["dep:tokio"]
 # Async + TLS together.
 async-tls = ["async", "tls", "dep:tokio-rustls"]
+# Dates and times as `chrono` types.
+chrono = ["dep:chrono"]
+# UUIDs as `uuid::Uuid`.
+uuid = ["dep:uuid"]
+# JSON as `serde_json::Value`, or any serde type through `Json<T>`.
+json = ["dep:serde", "dep:serde_json"]
+# Exact decimals as `rust_decimal::Decimal`.
+decimal = ["dep:rust_decimal"]
 
 [dependencies]
 # SCRAM-SHA-256 (RFC 5802 / 7677) — pure-Rust RustCrypto, no OpenSSL/native-tls.
@@ -49,7 +59,15 @@ webpki-roots = { version = "0.26", optional = true }
 tokio = { version = "1", default-features = false, features = ["net", "io-util", "rt", "time", "sync"], optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"], optional = true }
 
+# Optional value types.
+chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
+uuid = { version = "1", default-features = false, features = ["std"], optional = true }
+serde = { version = "1", default-features = false, features = ["std"], optional = true }
+serde_json = { version = "1", default-features = false, features = ["std"], optional = true }
+rust_decimal = { version = "1", default-features = false, features = ["std"], optional = true }
+
 [dev-dependencies]
+serde = { version = "1", features = ["derive"] }
 # Integration tests boot a real `nusadb-server` child process; the async tests need the Tokio macros.
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
