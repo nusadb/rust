@@ -46,7 +46,7 @@ jobs:
       - name: Format and clippy
         run: |
           cargo fmt --all --check
-          for features in "" "tls" "async" "async-tls"; do
+          for features in "" "tls" "async" "async-tls" "chrono" "uuid" "json" "decimal" "tracing"; do
             cargo clippy --all-targets --no-default-features --features "${features}" -- -D warnings
           done
 
@@ -73,4 +73,12 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${GITHUB_REF_NAME}" --generate-notes --verify-tag
+        # The notes are this version's section of CHANGELOG.md.
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '$0 == "## " v {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "::error::CHANGELOG.md has no section for $version"
+            exit 1
+          fi
+          gh release create "${GITHUB_REF_NAME}" --notes-file notes.md --verify-tag
