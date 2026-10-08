@@ -287,7 +287,12 @@ fn clean_session(conn: &mut Connection, reset: bool) -> bool {
     if conn.in_transaction() && conn.query("ROLLBACK").is_err() {
         return false;
     }
-    if reset && (conn.query("RESET ALL").is_err() || conn.query("UNLISTEN *").is_err()) {
+    // The reset also clears the settings the connection's config applies; apply them again.
+    if reset
+        && (conn.query("RESET ALL").is_err()
+            || conn.query("UNLISTEN *").is_err()
+            || conn.apply_session().is_err())
+    {
         return false;
     }
     // Notifications delivered for the last user are not the next user's.

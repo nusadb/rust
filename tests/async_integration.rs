@@ -60,37 +60,53 @@ impl Server {
 
     /// Boot the server with extra CLI args (e.g. `--auth-user USER:PASSWORD` to require SCRAM).
     fn start_with(bin: &PathBuf, extra_args: &[&str]) -> Self {
-        let port = free_port();
-        let uniq = UNIQ.fetch_add(1, Ordering::SeqCst);
-        let data_dir =
-            std::env::temp_dir().join(format!("turbo_ait_{}_{}", std::process::id(), uniq));
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let child = Command::new(bin)
-            .args([
-                "--listen",
-                &format!("127.0.0.1:{port}"),
-                "--data-dir",
-                data_dir.to_str().unwrap(),
-            ])
-            .args(extra_args)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn nusadb-server");
-        let server = Self {
-            child,
-            port,
-            data_dir,
-        };
+        // The port is free when picked but not reserved, so a test running alongside can take it
+        // first; this server then fails to bind and exits. Seeing that, start again on another.
+        for _ in 0..5 {
+            let port = free_port();
+            let uniq = UNIQ.fetch_add(1, Ordering::SeqCst);
+            let data_dir =
+                std::env::temp_dir().join(format!("turbo_ait_{}_{}", std::process::id(), uniq));
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let child = Command::new(bin)
+                .args([
+                    "--listen",
+                    &format!("127.0.0.1:{port}"),
+                    "--data-dir",
+                    data_dir.to_str().unwrap(),
+                ])
+                .args(extra_args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn nusadb-server");
+            let mut server = Self {
+                child,
+                port,
+                data_dir,
+            };
+            if server.wait_ready() {
+                return server;
+            }
+        }
+        panic!("nusadb-server did not start");
+    }
+
+    /// Wait until the port answers and this server, not another, is the one listening on it.
+    fn wait_ready(&mut self) -> bool {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
-            if TcpStream::connect(("127.0.0.1", server.port)).is_ok() {
+            if self.child.try_wait().unwrap().is_some() {
+                return false;
+            }
+            if TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
+                // Give the listener a beat to finish binding before the first real frame.
                 std::thread::sleep(Duration::from_millis(150));
-                break;
+                return self.child.try_wait().unwrap().is_none();
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        server
+        panic!("server on port {} did not become ready", self.port);
     }
 
     fn config(&self) -> Config {
@@ -102,6 +118,7 @@ impl Server {
             database: "nusadb".to_owned(),
             connect_timeout: Some(Duration::from_secs(5)),
             tls: None,
+            ..Config::default()
         }
     }
 }
@@ -560,4 +577,241 @@ async fn async_idle_timeout_closes_every_expired_connection() {
         0,
         "the expired connection under the fresh one is closed"
     );
+}
+
+/// An async source that never produces a byte.
+struct Pending;
+
+impl tokio::io::AsyncRead for Pending {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn async_copy_cancelled_part_way_breaks_the_connection() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let pool = AsyncPool::with_options(server.config(), PoolOptions::new(1));
+    {
+        let mut conn = pool.get().await.unwrap();
+        conn.execute("CREATE TABLE c (id INT NOT NULL, PRIMARY KEY (id))")
+            .await
+            .unwrap();
+        let mut source = Pending;
+        let load = conn.copy_in("COPY c FROM STDIN", &mut source);
+        assert!(tokio::time::timeout(Duration::from_millis(200), load)
+            .await
+            .is_err());
+        assert!(conn.is_broken());
+        assert!(conn
+            .query("SELECT 1")
+            .await
+            .unwrap_err()
+            .is_connection_error());
+    }
+    assert_eq!(pool.idle(), 0);
+    let mut conn = pool.get().await.unwrap();
+    assert_eq!(first_int(&mut conn, "SELECT count(*) FROM c").await, 0);
+}
+
+#[tokio::test]
+async fn async_orm() {
+    use nusadb::orm::{Delete, Insert, Select, Update};
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let mut conn = AsyncConnection::connect_config(&server.config())
+        .await
+        .unwrap();
+    conn.execute("CREATE TABLE t (id INT NOT NULL, v INT, PRIMARY KEY (id))")
+        .await
+        .unwrap();
+    for id in 1..=4_i64 {
+        Insert::into("t")
+            .set("id", id)
+            .set("v", id * 10)
+            .run_async(&mut conn)
+            .await
+            .unwrap();
+    }
+    Update::table("t")
+        .set("v", 0_i64)
+        .filter("id", 4_i64)
+        .run_async(&mut conn)
+        .await
+        .unwrap();
+    Delete::from("t")
+        .filter("id", 3_i64)
+        .run_async(&mut conn)
+        .await
+        .unwrap();
+    let q = Select::from("t").gt("v", 0_i64);
+    assert_eq!(q.count_async(&mut conn).await.unwrap(), 2);
+    assert_eq!(
+        q.sum_async("v", &mut conn).await.unwrap(),
+        Some(nusadb::Value::Int(30))
+    );
+    assert_eq!(q.avg_async("v", &mut conn).await.unwrap(), Some(15.0));
+    let rows = q.order_by("id", true).fetch_async(&mut conn).await.unwrap();
+    assert_eq!(rows.rows[0].get::<i64>(0).unwrap(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn async_client_shared_by_many_tasks() {
+    use nusadb::AsyncClient;
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let mut server = Server::start(&bin);
+    let client = AsyncClient::connect_config(&server.config()).await.unwrap();
+
+    // Every task gets its own answer.
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..64_i64 {
+        let client = client.clone();
+        tasks.spawn(async move {
+            let rows = client.query_params("SELECT $1 * 2", &[&i]).await.unwrap();
+            (i, rows.rows[0].get::<i64>(0).unwrap())
+        });
+    }
+    while let Some(done) = tasks.join_next().await {
+        let (i, doubled) = done.unwrap();
+        assert_eq!(doubled, i * 2);
+    }
+
+    // A failing statement fails only its own call.
+    let (a, b, c) = tokio::join!(
+        client.query("SELECT 1"),
+        client.query("SELECT * FROM nosuch"),
+        client.query("SELECT 3")
+    );
+    assert_eq!(a.unwrap().rows[0].get::<i64>(0).unwrap(), 1);
+    assert_eq!(
+        b.unwrap_err().code(),
+        Some(nusadb::sqlstate::UNDEFINED_TABLE)
+    );
+    assert_eq!(c.unwrap().rows[0].get::<i64>(0).unwrap(), 3);
+
+    // A caller that stops waiting leaves the connection in step for everyone else.
+    let slow = client.query("SELECT count(*) FROM generate_series(1, 3000000) AS g(i)");
+    assert!(tokio::time::timeout(Duration::from_millis(5), slow)
+        .await
+        .is_err());
+    let rows = client.query("SELECT 5").await.unwrap();
+    assert_eq!(rows.rows[0].get::<i64>(0).unwrap(), 5);
+    assert!(!client.is_broken());
+
+    // Notifications are collected as replies are read.
+    client.execute("LISTEN ch").await.unwrap();
+    let mut other = AsyncConnection::connect_config(&server.config())
+        .await
+        .unwrap();
+    other.notify("ch", Some("hello")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    client.query("SELECT 1").await.unwrap();
+    let notes = client.notifications();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].payload, "hello");
+
+    // The server goes away: calls fail, and the client says it is broken.
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+    assert!(client.query("SELECT 1").await.is_err());
+    assert!(client.is_broken());
+    assert!(client
+        .query("SELECT 1")
+        .await
+        .unwrap_err()
+        .is_connection_error());
+}
+
+/// The async calls can run inside `tokio::spawn`: their futures are `Send`.
+#[allow(dead_code, reason = "compile-time check only")]
+fn async_futures_are_send(conn: &mut AsyncConnection, client: &nusadb::AsyncClient) {
+    fn send<T: Send>(_: T) {}
+    let n = 1_i64;
+    send(conn.query_params("SELECT $1", &[&n]));
+    send(client.query_params("SELECT $1", &[&n]));
+    send(client.query("SELECT 1"));
+}
+
+#[tokio::test]
+async fn async_statement_timeout_survives_a_pool_reset() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let config = Config {
+        statement_timeout: Some(Duration::from_millis(150)),
+        ..server.config()
+    };
+    let pool = AsyncPool::with_options(config, PoolOptions::new(1));
+    {
+        let mut conn = pool.get().await.unwrap();
+        assert_eq!(
+            first_text(&mut conn, "SHOW statement_timeout").await,
+            "150ms"
+        );
+        conn.execute("SET statement_timeout = '5s'").await.unwrap();
+    }
+    let mut conn = pool.get().await.unwrap();
+    assert_eq!(
+        first_text(&mut conn, "SHOW statement_timeout").await,
+        "150ms"
+    );
+}
+
+#[tokio::test]
+async fn async_client_takes_only_a_connection_in_step() {
+    use nusadb::AsyncClient;
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let slow = "SELECT count(*) FROM generate_series(1, 3000000) AS g(i)";
+
+    // A connection with a reply still in flight is broken, and the client refuses it.
+    let mut conn = AsyncConnection::connect_config(&server.config())
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5), conn.query(slow))
+            .await
+            .is_err()
+    );
+    assert!(AsyncClient::from_connection(conn).await.is_err());
+
+    // One inside a transaction would share it with every task: refused.
+    let mut conn = AsyncConnection::connect_config(&server.config())
+        .await
+        .unwrap();
+    conn.begin().await.unwrap();
+    assert!(AsyncClient::from_connection(conn).await.is_err());
+
+    // A row stream dropped part way is finished first; the first caller gets its own reply.
+    let mut conn = AsyncConnection::connect_config(&server.config())
+        .await
+        .unwrap();
+    let mut stream = conn
+        .query_stream_with("SELECT i FROM generate_series(1, 100) AS g(i)", &[], 10)
+        .await
+        .unwrap();
+    stream.next().await.unwrap().unwrap();
+    drop(stream);
+    let client = AsyncClient::from_connection(conn).await.unwrap();
+    let rows = client.query("SELECT 42").await.unwrap();
+    assert_eq!(rows.rows[0].get::<i64>(0).unwrap(), 42);
 }

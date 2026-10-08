@@ -1,6 +1,6 @@
 //! Async API on the [Tokio](https://tokio.rs) runtime (feature `async`). [`AsyncConnection`] mirrors
-//! the sync [`Connection`](crate::Connection) — handshake (trust / SCRAM-SHA-256), simple and
-//! extended (parameterized / prepared) queries, transactions — and [`AsyncPool`] pools them. With the
+//! the sync [`Connection`](crate::Connection) (handshake with trust or SCRAM-SHA-256, simple and
+//! extended (parameterized / prepared) queries, transactions), and [`AsyncPool`] pools them. With the
 //! `async-tls` feature, connections can run over implicit TLS 1.3 (tokio-rustls).
 //!
 //! The framing codec, SCRAM math, value decoding, and result assembly are shared with the sync path;
@@ -15,9 +15,9 @@ use tokio::net::TcpStream;
 
 use crate::connection::{
     bind_frame, close_statement, copy_count, decode_error, decode_notification, describe_portal,
-    execute_portal, param_tags, parse_frame, quote_identifier, quote_literal, CancelHandle, Config,
-    Notification, Prepared, QueryResult, ResultAccumulator, Row, StreamState, StreamStep,
-    STATEMENT_CACHE_SIZE,
+    execute_portal, param_tags, parse_frame, quote_identifier, quote_literal, session_sql,
+    set_keepalive, CancelHandle, Config, Notification, Prepared, QueryResult, ResultAccumulator,
+    Row, StreamState, StreamStep, STATEMENT_CACHE_SIZE,
 };
 use crate::error::{Error, Result};
 use crate::pool::PoolOptions;
@@ -29,7 +29,7 @@ use crate::scram::Scram;
 use crate::value::ToSql;
 
 /// The async byte transport: a Tokio TCP socket or (feature `async-tls`) a tokio-rustls TLS stream.
-enum AsyncTransport {
+pub(crate) enum AsyncTransport {
     Plain(TcpStream),
     #[cfg(feature = "async-tls")]
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
@@ -85,7 +85,7 @@ impl tokio::io::AsyncWrite for AsyncTransport {
     }
 }
 
-async fn read_frame<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Result<Frame> {
+pub(crate) async fn read_frame<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Result<Frame> {
     let mut header = [0u8; HEADER_LEN];
     r.read_exact(&mut header).await?;
     let kind = header[0];
@@ -103,7 +103,10 @@ async fn read_frame<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Result<Frame>
     Ok(Frame { kind, payload })
 }
 
-async fn write_frames<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, frames: &[u8]) -> Result<()> {
+pub(crate) async fn write_frames<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    frames: &[u8],
+) -> Result<()> {
     w.write_all(frames).await?;
     w.flush().await?;
     Ok(())
@@ -125,6 +128,9 @@ pub struct AsyncConnection {
     /// A row stream was dropped before its end: the exchange still needs a `Sync`, sent before
     /// the next message.
     unsettled: bool,
+    /// A COPY is under way: cleared by the `ReadyForQuery` that ends it, so a COPY call cancelled
+    /// part way leaves it set.
+    copying: bool,
     notifications: VecDeque<Notification>,
     /// The transaction status the last `ReadyForQuery` reported.
     txn_status: TransactionStatus,
@@ -140,6 +146,19 @@ impl AsyncConnection {
 
     /// Open a connection from an explicit [`Config`].
     pub async fn connect_config(config: &Config) -> Result<Self> {
+        let started = crate::trace::start();
+        let result = Self::connect_untraced(config).await;
+        crate::trace::connected(
+            &config.host,
+            config.port,
+            &config.database,
+            started,
+            &result,
+        );
+        result
+    }
+
+    async fn connect_untraced(config: &Config) -> Result<Self> {
         let connect = TcpStream::connect((config.host.as_str(), config.port));
         let tcp = match config.connect_timeout {
             Some(timeout) => tokio::time::timeout(timeout, connect).await.map_err(|_| {
@@ -151,6 +170,7 @@ impl AsyncConnection {
             None => connect.await?,
         };
         tcp.set_nodelay(true).ok();
+        set_keepalive(&socket2::SockRef::from(&tcp), config.keepalive)?;
         let transport = build_async_transport(tcp, config).await?;
         let mut conn = Self {
             stream: BufReader::new(transport),
@@ -165,18 +185,36 @@ impl AsyncConnection {
             stmt_cache: std::collections::HashMap::new(),
             stmt_cache_order: VecDeque::new(),
             unsettled: false,
+            copying: false,
             notifications: VecDeque::new(),
             txn_status: TransactionStatus::Idle,
             broken: false,
         };
         conn.handshake(config).await?;
+        conn.apply_session().await?;
         Ok(conn)
     }
 
+    /// Apply the session settings the [`Config`] asks for, at connect and after a pool reset.
+    async fn apply_session(&mut self) -> Result<()> {
+        if let Some(sql) = session_sql(&self.cancel_target) {
+            self.query(&sql).await?;
+        }
+        Ok(())
+    }
+
     async fn send(&mut self, frames: &[u8]) -> Result<()> {
+        if self.copying {
+            // A COPY call was cancelled part way: the server is still inside it.
+            self.broken = true;
+            return Err(broken_connection());
+        }
         if self.unsettled {
             self.unsettled = false;
             self.sync_and_drain().await?;
+        }
+        if frames.is_empty() {
+            return Ok(());
         }
         self.write(frames).await
     }
@@ -207,6 +245,7 @@ impl AsyncConnection {
             let frame = read_frame(&mut self.stream).await?;
             self.broken = false;
             if frame.kind == backend::READY {
+                self.copying = false;
                 if let Some(status) = TransactionStatus::from_ready(&frame.payload) {
                     self.txn_status = status;
                 }
@@ -229,7 +268,7 @@ impl AsyncConnection {
             .frame(frontend::STARTUP);
         self.send(&startup).await?;
 
-        // Authentication: a single top-level message — either an immediate AuthOk (trust) or an
+        // Authentication: a single top-level message: either an immediate AuthOk (trust) or an
         // AuthSASL that begins SCRAM. `scram` drives the rest of the SASL exchange and consumes its
         // trailing AuthOk, so exactly one auth frame is read here before the post-auth stream.
         let frame = self.recv().await?;
@@ -324,6 +363,13 @@ impl AsyncConnection {
 
     /// Run a simple (text) query with no parameters.
     pub async fn query(&mut self, sql: &str) -> Result<QueryResult> {
+        let started = crate::trace::start();
+        let result = self.query_untraced(sql).await;
+        crate::trace::finished("query", sql, started, &result);
+        result
+    }
+
+    async fn query_untraced(&mut self, sql: &str) -> Result<QueryResult> {
         let frame = Writer::new().str(sql).frame(frontend::QUERY);
         self.send(&frame).await?;
         self.collect().await
@@ -331,6 +377,17 @@ impl AsyncConnection {
 
     /// Run a query with positional `$1..$n` parameters (extended protocol, one-shot unnamed statement).
     pub async fn query_params(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<QueryResult> {
+        let started = crate::trace::start();
+        let result = self.query_params_untraced(sql, params).await;
+        crate::trace::finished("query_params", sql, started, &result);
+        result
+    }
+
+    async fn query_params_untraced(
+        &mut self,
+        sql: &str,
+        params: &[&dyn ToSql],
+    ) -> Result<QueryResult> {
         let encoded: Vec<Option<Vec<u8>>> = params
             .iter()
             .map(|p| p.try_to_sql_text())
@@ -346,6 +403,13 @@ impl AsyncConnection {
 
     /// Prepare a statement for repeated execution. Reuse it with [`Self::query_prepared`].
     pub async fn prepare(&mut self, sql: &str) -> Result<Prepared> {
+        let started = crate::trace::start();
+        let result = self.prepare_untraced(sql).await;
+        crate::trace::finished("prepare", sql, started, &result);
+        result
+    }
+
+    async fn prepare_untraced(&mut self, sql: &str) -> Result<Prepared> {
         self.stmt_counter += 1;
         let name = format!("nusadb_stmt_{}", self.stmt_counter);
         let mut batch = parse_frame(&name, sql, &[]);
@@ -359,6 +423,17 @@ impl AsyncConnection {
 
     /// Execute a previously [`Self::prepare`]d statement with parameters.
     pub async fn query_prepared(
+        &mut self,
+        stmt: &Prepared,
+        params: &[&dyn ToSql],
+    ) -> Result<QueryResult> {
+        let started = crate::trace::start();
+        let result = self.query_prepared_untraced(stmt, params).await;
+        crate::trace::finished("query_prepared", stmt.sql(), started, &result);
+        result
+    }
+
+    async fn query_prepared_untraced(
         &mut self,
         stmt: &Prepared,
         params: &[&dyn ToSql],
@@ -474,6 +549,15 @@ impl AsyncConnection {
         Ok(stream)
     }
 
+    /// Finish a row stream that was dropped part way, if there is one.
+    pub(crate) async fn settle(&mut self) -> Result<()> {
+        if self.unsettled {
+            self.unsettled = false;
+            self.sync_and_drain().await?;
+        }
+        Ok(())
+    }
+
     /// End an extended-query exchange: `Sync`, then read through `ReadyForQuery`.
     async fn sync_and_drain(&mut self) -> Result<()> {
         self.write(&Writer::new().frame(frontend::SYNC)).await?;
@@ -508,7 +592,7 @@ impl AsyncConnection {
         self.query("ROLLBACK").await.map(|_| ())
     }
 
-    /// Establish a savepoint in the open transaction (`SAVEPOINT name`) — the async mirror of
+    /// Establish a savepoint in the open transaction (`SAVEPOINT name`), the async mirror of
     /// [`Connection::savepoint`](crate::Connection::savepoint).
     pub async fn savepoint(&mut self, name: &str) -> Result<()> {
         self.query(&format!("SAVEPOINT {}", quote_identifier(name)))
@@ -530,7 +614,7 @@ impl AsyncConnection {
             .map(|_| ())
     }
 
-    /// Subscribe to asynchronous notifications on `channel` (`LISTEN channel`) — the async mirror of
+    /// Subscribe to asynchronous notifications on `channel` (`LISTEN channel`), the async mirror of
     /// [`Connection::listen`](crate::Connection::listen).
     pub async fn listen(&mut self, channel: &str) -> Result<()> {
         self.query(&format!("LISTEN {}", quote_identifier(channel)))
@@ -600,7 +684,7 @@ impl AsyncConnection {
         }
     }
 
-    /// Bulk-load a table via `COPY <table> FROM STDIN` (§12.1) — the async mirror of
+    /// Bulk-load a table via `COPY <table> FROM STDIN` (§12.1), the async mirror of
     /// [`Connection::copy_in`](crate::Connection::copy_in). Streams `source`'s text-format bytes
     /// (tab-delimited, `\N` for NULL) as `CopyData` frames and returns the number of rows loaded.
     ///
@@ -612,7 +696,19 @@ impl AsyncConnection {
         sql: &str,
         source: &mut R,
     ) -> Result<u64> {
-        self.send(&Writer::new().str(sql).frame(frontend::QUERY))
+        self.send(&[]).await?;
+        self.copying = true;
+        let loaded = self.copy_in_exchange(sql, source).await;
+        self.end_copy();
+        loaded
+    }
+
+    async fn copy_in_exchange<R: tokio::io::AsyncRead + Unpin>(
+        &mut self,
+        sql: &str,
+        source: &mut R,
+    ) -> Result<u64> {
+        self.write(&Writer::new().str(sql).frame(frontend::QUERY))
             .await?;
         self.await_copy_start(backend::COPY_IN).await?;
         let mut buf = vec![0u8; 64 * 1024];
@@ -620,12 +716,12 @@ impl AsyncConnection {
             match source.read(&mut buf).await {
                 Ok(0) => break,
                 Ok(n) => {
-                    self.send(&Writer::new().raw(&buf[..n]).frame(frontend::COPY_DATA))
+                    self.write(&Writer::new().raw(&buf[..n]).frame(frontend::COPY_DATA))
                         .await?;
                 }
                 Err(e) => {
                     let _ = self
-                        .send(
+                        .write(
                             &Writer::new()
                                 .str("nusadb: client read error during COPY")
                                 .frame(frontend::COPY_FAIL),
@@ -636,11 +732,12 @@ impl AsyncConnection {
                 }
             }
         }
-        self.send(&Writer::new().frame(frontend::COPY_DONE)).await?;
+        self.write(&Writer::new().frame(frontend::COPY_DONE))
+            .await?;
         self.finish_copy().await
     }
 
-    /// Bulk-export a table via `COPY <table> TO STDOUT` (§12.2) — the async mirror of
+    /// Bulk-export a table via `COPY <table> TO STDOUT` (§12.2), the async mirror of
     /// [`Connection::copy_out`](crate::Connection::copy_out). Writes every `CopyData` chunk into
     /// `sink` (raw text-format bytes) and returns the number of rows exported.
     pub async fn copy_out<W: tokio::io::AsyncWrite + Unpin>(
@@ -648,7 +745,19 @@ impl AsyncConnection {
         sql: &str,
         sink: &mut W,
     ) -> Result<u64> {
-        self.send(&Writer::new().str(sql).frame(frontend::QUERY))
+        self.send(&[]).await?;
+        self.copying = true;
+        let exported = self.copy_out_exchange(sql, sink).await;
+        self.end_copy();
+        exported
+    }
+
+    async fn copy_out_exchange<W: tokio::io::AsyncWrite + Unpin>(
+        &mut self,
+        sql: &str,
+        sink: &mut W,
+    ) -> Result<u64> {
+        self.write(&Writer::new().str(sql).frame(frontend::QUERY))
             .await?;
         self.await_copy_start(backend::COPY_OUT).await?;
         loop {
@@ -737,6 +846,19 @@ impl AsyncConnection {
         CancelHandle::new(&self.cancel_target, self.backend_pid, self.backend_secret)
     }
 
+    /// The socket (with anything already buffered from it), the cancel key, and the
+    /// notifications received so far: what an [`AsyncClient`](crate::AsyncClient) takes over.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        BufReader<AsyncTransport>,
+        CancelHandle,
+        VecDeque<Notification>,
+    ) {
+        let cancel = self.cancel_handle();
+        (self.stream, cancel, self.notifications)
+    }
+
     /// Where this connection's transaction stands, as of the last statement it ran.
     #[must_use]
     pub fn transaction_status(&self) -> TransactionStatus {
@@ -754,7 +876,15 @@ impl AsyncConnection {
     /// rather than reuse it.
     #[must_use]
     pub fn is_broken(&self) -> bool {
-        self.broken
+        self.broken || self.copying
+    }
+
+    /// A COPY that ended before the server's `ReadyForQuery` left the exchange part way.
+    fn end_copy(&mut self) {
+        if self.copying {
+            self.copying = false;
+            self.broken = true;
+        }
     }
 
     /// Politely close the connection (`Terminate`).
@@ -1017,7 +1147,11 @@ async fn clean_async(conn: &mut AsyncConnection, reset: bool) -> bool {
     if conn.in_transaction() && conn.query("ROLLBACK").await.is_err() {
         return false;
     }
-    if reset && (conn.query("RESET ALL").await.is_err() || conn.query("UNLISTEN *").await.is_err())
+    // The reset also clears the settings the connection's config applies; apply them again.
+    if reset
+        && (conn.query("RESET ALL").await.is_err()
+            || conn.query("UNLISTEN *").await.is_err()
+            || conn.apply_session().await.is_err())
     {
         return false;
     }

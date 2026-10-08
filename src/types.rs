@@ -202,7 +202,10 @@ mod chrono_types {
         }
     }
 
-    impl<Tz: chrono::TimeZone> ToSql for DateTime<Tz> {
+    impl<Tz: chrono::TimeZone> ToSql for DateTime<Tz>
+    where
+        Tz::Offset: Sync,
+    {
         // Sent as UTC: the instant is exact whatever the offset (one with seconds included), and
         // the server keeps the instant, not the offset.
         fn to_sql_text(&self) -> Option<Vec<u8>> {
@@ -356,7 +359,7 @@ mod json_types {
     #[derive(Debug, Clone, PartialEq, Eq, Default)]
     pub struct Json<T>(pub T);
 
-    impl<T: serde::Serialize> ToSql for Json<T> {
+    impl<T: serde::Serialize + Sync> ToSql for Json<T> {
         /// The JSON text, or `None` when the value cannot be serialized; the driver binds through
         /// [`try_to_sql_text`](ToSql::try_to_sql_text), which reports that as an error.
         fn to_sql_text(&self) -> Option<Vec<u8>> {

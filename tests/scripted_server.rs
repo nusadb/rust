@@ -84,6 +84,7 @@ fn config(port: u16) -> Config {
         database: "nusadb".to_owned(),
         connect_timeout: Some(Duration::from_secs(5)),
         tls: None,
+        ..Config::default()
     }
 }
 
@@ -132,4 +133,56 @@ fn an_unreadable_reply_breaks_the_connection() {
     let err = conn.query("SELECT 1").unwrap_err();
     assert!(err.is_connection_error(), "{err:?}");
     assert!(conn.is_broken(), "the rest of the reply was left unread");
+}
+
+#[cfg(feature = "async")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_client_pipelines_concurrent_calls() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(read_kind(&mut s), b'S');
+        s.write_all(&frame(b'R', &0_u32.to_be_bytes())).unwrap();
+        s.write_all(&frame(b'Z', b"I")).unwrap();
+        // Both queries must arrive before either is answered.
+        let both = read_kind(&mut s) == b'Q' && read_kind(&mut s) == b'Q';
+        tx.send(both).unwrap();
+        for _ in 0..2 {
+            s.write_all(&frame(b'C', &str_field("SELECT 0"))).unwrap();
+            s.write_all(&frame(b'Z', b"I")).unwrap();
+        }
+        let _ = read_kind(&mut s);
+    });
+    let client = nusadb::AsyncClient::connect_config(&config(port))
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(client.query("SELECT 1"), client.query("SELECT 2"));
+    assert!(
+        rx.recv().unwrap(),
+        "the second query waited for the first reply"
+    );
+    a.unwrap();
+    b.unwrap();
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn a_shared_client_finishes_a_dropped_stream_first() {
+    let (port, seen) = scripted_server();
+    let mut conn = nusadb::AsyncConnection::connect_config(&config(port))
+        .await
+        .unwrap();
+    let mut stream = conn.query_stream_with("SELECT i", &[], 1).await.unwrap();
+    assert!(stream.next().await.unwrap().is_ok());
+    drop(stream);
+    let client = nusadb::AsyncClient::from_connection(conn).await.unwrap();
+    client.query("SELECT 1").await.unwrap();
+    assert_eq!(
+        seen.recv().unwrap(),
+        b"YQ",
+        "Sync, then the client's statement"
+    );
 }

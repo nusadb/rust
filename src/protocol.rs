@@ -2,13 +2,13 @@
 //!
 //! A frame is `[type:u8][len:u32][payload]`, `len` the **total** size including the 5-byte header,
 //! big-endian throughout. Strings are length-prefixed UTF-8 (`[len:u32][bytes]`, **not**
-//! null-terminated). This module is pure encode/decode — no I/O policy, no SQL semantics.
+//! null-terminated). This module is pure encode/decode, with no I/O policy and no SQL semantics.
 
 use std::io::{Read, Write};
 
 use crate::error::{Error, Result};
 
-/// `"NUSA"` — every `Startup` payload begins with this magic (§2).
+/// `"NUSA"`: every `Startup` payload begins with this magic (§2).
 pub const PROTOCOL_MAGIC: u32 = 0x4E55_5341;
 /// Wire-protocol major version. A mismatch is rejected by the server.
 pub const PROTOCOL_MAJOR: u16 = 1;
@@ -17,7 +17,7 @@ pub const PROTOCOL_MAJOR: u16 = 1;
 pub const PROTOCOL_MINOR: u16 = 1;
 /// The frame header is `type:u8` + `len:u32`.
 pub const HEADER_LEN: usize = 5;
-/// Frames larger than this are rejected before allocation (§17) — bounds memory vs a crafted length.
+/// Frames larger than this are rejected before allocation (§17), bounding memory against a crafted length.
 pub const MAX_FRAME_LEN: u32 = 256 * 1024 * 1024;
 /// The only SASL mechanism offered/used.
 pub const SCRAM_MECHANISM: &str = "SCRAM-SHA-256";
@@ -64,10 +64,10 @@ pub mod backend {
     pub const COPY_DATA: u8 = b'd';
     /// `CopyDone` (`c`).
     pub const COPY_DONE: u8 = b'c';
-    /// `ParameterStatus` (`S`) — a `name=value` server runtime parameter, sent during the startup
+    /// `ParameterStatus` (`S`): a `name=value` server runtime parameter, sent during the startup
     /// handshake. The driver records nothing from it, so it is consumed and skipped.
     pub const PARAMETER_STATUS: u8 = b'S';
-    /// `NotificationResponse` (`A`) — an asynchronous `LISTEN`/`NOTIFY` message: `[pid:u32][channel:str]
+    /// `NotificationResponse` (`A`): an asynchronous `LISTEN`/`NOTIFY` message: `[pid:u32][channel:str]
     /// [payload:str]`. Pushed by the server while the connection is idle, so it can arrive between
     /// query responses; the driver buffers it for `notifications()`/`poll_notification`.
     pub const NOTIFICATION_RESPONSE: u8 = b'A';
@@ -99,15 +99,15 @@ pub mod frontend {
     pub const SASL_INITIAL: u8 = b'p';
     /// `SASLResponse` (`r`).
     pub const SASL_RESPONSE: u8 = b'r';
-    /// `CancelRequest` (`K`) — sent in place of `Startup` on a fresh connection.
+    /// `CancelRequest` (`K`): sent in place of `Startup` on a fresh connection.
     pub const CANCEL: u8 = b'K';
     /// `Terminate` (`X`).
     pub const TERMINATE: u8 = b'X';
-    /// `CopyData` (`d`) — a chunk of `COPY ... FROM STDIN` data (§12.1).
+    /// `CopyData` (`d`): a chunk of `COPY ... FROM STDIN` data (§12.1).
     pub const COPY_DATA: u8 = b'd';
-    /// `CopyDone` (`c`) — end of the client's COPY data stream.
+    /// `CopyDone` (`c`): end of the client's COPY data stream.
     pub const COPY_DONE: u8 = b'c';
-    /// `CopyFail` (`f`): `[message:Str]` — abort the in-progress COPY.
+    /// `CopyFail` (`f`): `[message:Str]`, aborting the in-progress COPY.
     pub const COPY_FAIL: u8 = b'f';
 }
 
@@ -128,7 +128,7 @@ pub mod auth {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TypeTag {
-    /// `0x00` — the server could not resolve the type; treat as `TEXT`.
+    /// `0x00`: the server could not resolve the type; treat as `TEXT`.
     Unknown,
     /// `0x01` `BOOL`.
     Bool,

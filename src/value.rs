@@ -3,7 +3,7 @@
 //! back into a Rust type).
 //!
 //! Arbitrary-precision / arbitrary-shape types (`NUMERIC`, `DATE`/`TIME`/`TIMESTAMP*`, `INTERVAL`,
-//! `UUID`, `JSON`, `ARRAY`, `VECTOR`) are kept as their canonical text — lossless and round-trippable.
+//! `UUID`, `JSON`, `ARRAY`, `VECTOR`) are kept as their canonical text, lossless and round-trippable.
 //! `BOOL`/`INT`/`FLOAT` decode to native `bool`/`i64`/`f64`; `BYTES` decodes the `\x<hex>` text form
 //! to raw bytes.
 
@@ -22,14 +22,14 @@ pub enum Value {
     Int(i64),
     /// `FLOAT` (IEEE-754 double).
     Float(f64),
-    /// `NUMERIC` — canonical decimal text (exact at arbitrary precision).
+    /// `NUMERIC`: canonical decimal text (exact at arbitrary precision).
     Numeric(String),
     /// `TEXT`.
     Text(String),
-    /// `BYTES` — raw field bytes as received.
+    /// `BYTES`: raw field bytes as received.
     Bytes(Vec<u8>),
     /// `DATE`, `TIME`, `TIMETZ`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL`, `UUID`, `JSON`, `ARRAY`,
-    /// `VECTOR` — kept as canonical text, tagged so callers know the column's declared type.
+    /// `VECTOR`, kept as canonical text, tagged so callers know the column's declared type.
     Typed {
         /// The column's declared type.
         tag: TypeTag,
@@ -165,7 +165,9 @@ impl std::fmt::Display for Value {
 /// Bind a Rust value as a positional `$n` parameter. Parameters travel in **text format** (§10.4)
 /// with the type each declares, so the server binds them as exactly that type (a `&str` that looks
 /// like a number still binds as text); `None` is SQL `NULL`.
-pub trait ToSql {
+///
+/// `Sync` so that `&dyn ToSql` parameters can be held by a future that moves between threads.
+pub trait ToSql: Sync {
     /// Render to the text bytes the wire carries, or `None` for SQL `NULL`.
     fn to_sql_text(&self) -> Option<Vec<u8>>;
 

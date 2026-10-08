@@ -35,6 +35,13 @@ pub struct Config {
     /// TLS settings, or `None` for a plaintext connection. Requires the `tls` feature to take effect
     /// (a `Some` value without the feature is a [`Error::Config`] at connect time).
     pub tls: Option<TlsConfig>,
+    /// Send TCP keepalive probes once the connection has been idle this long, so a dead server or
+    /// a dropped network path is noticed. `None` leaves the operating system's default.
+    pub keepalive: Option<Duration>,
+    /// Have the server cancel any statement that runs longer than this (it fails with SQLSTATE
+    /// `57014`). Set for the session at connect, and again after a pool resets the session.
+    /// `None` keeps the server's setting.
+    pub statement_timeout: Option<Duration>,
 }
 
 impl Default for Config {
@@ -47,13 +54,30 @@ impl Default for Config {
             database: "nusadb".to_owned(),
             connect_timeout: None,
             tls: None,
+            keepalive: None,
+            statement_timeout: None,
         }
     }
 }
 
 impl Config {
-    /// Parse a `nusadb://[user[:password]@]host[:port]/database` URL into a [`Config`]. The
-    /// `nusadbs://` scheme enables TLS (with public-root verification; refine via [`Config::tls`]).
+    /// Parse a `nusadb://[user[:password]@]host[:port][/database][?key=value&...]` URL into a
+    /// [`Config`]. The `nusadbs://` scheme enables TLS (with public-root verification). An IPv6
+    /// host goes in brackets (`nusadb://[::1]:5678/db`); percent-encode reserved characters in
+    /// the user, password and database.
+    ///
+    /// Query keys:
+    ///
+    /// | key | value |
+    /// |---|---|
+    /// | `connect_timeout`, `statement_timeout`, `keepalive` | a duration: `30` (seconds), `500ms`, `30s`, `5min`, `1h` |
+    /// | `tls` | `disable`, `require` (verify against the public roots), or `insecure` (no verification; tests only) |
+    /// | `tls_ca` | path of a PEM file of CA certificates to trust instead of the public roots |
+    /// | `tls_cert`, `tls_key` | paths of the PEM client certificate and key, for a server that requires one |
+    ///
+    /// # Errors
+    /// [`Error::Config`] on a malformed URL, an unknown key or value, or a file that cannot be
+    /// read.
     pub fn from_url(url: &str) -> Result<Self> {
         let mut cfg = Self::default();
         let rest = if let Some(rest) = url.strip_prefix("nusadbs://") {
@@ -64,60 +88,202 @@ impl Config {
                 Error::Config("URL must start with nusadb:// or nusadbs://".to_owned())
             })?
         };
-        // Split optional `user:pass@` authority prefix.
-        let (authority, hostpart) = match rest.split_once('@') {
+        let (rest, query) = match rest.split_once('?') {
+            Some((rest, query)) => (rest, Some(query)),
+            None => (rest, None),
+        };
+        // The host cannot hold an `@`, so the last one ends the user and password.
+        let (authority, hostpart) = match rest.rsplit_once('@') {
             Some((auth, host)) => (Some(auth), host),
             None => (None, rest),
         };
         if let Some(auth) = authority {
             let (user, pass) = match auth.split_once(':') {
-                Some((u, p)) => (u, Some(p.to_owned())),
+                Some((u, p)) => (u, Some(p)),
                 None => (auth, None),
             };
             if !user.is_empty() {
-                cfg.user = decode_pct(user);
+                cfg.user = decode_pct(user)?;
             }
-            cfg.password = pass.map(|p| decode_pct(&p));
+            cfg.password = pass.map(decode_pct).transpose()?;
         }
-        // `host[:port]/database`
         let (host_port, db) = match hostpart.split_once('/') {
             Some((hp, db)) => (hp, Some(db)),
             None => (hostpart, None),
         };
-        if let Some((h, p)) = host_port.rsplit_once(':') {
-            cfg.host = h.to_owned();
-            cfg.port = p
-                .parse()
-                .map_err(|_| Error::Config(format!("invalid port {p:?}")))?;
-        } else if !host_port.is_empty() {
-            cfg.host = host_port.to_owned();
+        let (host, port) = split_host_port(host_port)?;
+        if !host.is_empty() {
+            cfg.host = host.to_owned();
         }
-        if let Some(db) = db {
-            if !db.is_empty() {
-                cfg.database = decode_pct(db);
-            }
+        if let Some(port) = port {
+            cfg.port = port
+                .parse()
+                .map_err(|_| Error::Config(format!("invalid port {port:?}")))?;
+        }
+        if let Some(db) = db.filter(|db| !db.is_empty()) {
+            cfg.database = decode_pct(db)?;
+        }
+        if let Some(query) = query {
+            cfg.apply_query(query)?;
         }
         Ok(cfg)
     }
+
+    fn apply_query(&mut self, query: &str) -> Result<()> {
+        let mut tls_mode = None;
+        let mut ca = None;
+        let mut client_cert = None;
+        let mut client_key = None;
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let value = decode_pct(value)?;
+            match key {
+                "connect_timeout" => self.connect_timeout = Some(positive(key, &value)?),
+                "statement_timeout" => self.statement_timeout = Some(parse_duration(key, &value)?),
+                "keepalive" => self.keepalive = Some(positive(key, &value)?),
+                "tls" => match value.as_str() {
+                    "disable" | "require" | "insecure" => tls_mode = Some(value),
+                    other => {
+                        return Err(Error::Config(format!(
+                            "tls must be disable, require or insecure, not {other:?}"
+                        )))
+                    }
+                },
+                "tls_ca" => ca = Some(read_file(key, &value)?),
+                "tls_cert" => client_cert = Some(read_file(key, &value)?),
+                "tls_key" => client_key = Some(read_file(key, &value)?),
+                other => return Err(Error::Config(format!("unknown URL parameter {other:?}"))),
+            }
+        }
+        if client_cert.is_some() != client_key.is_some() {
+            return Err(Error::Config("tls_cert and tls_key go together".to_owned()));
+        }
+        let wants_tls_files = ca.is_some() || client_cert.is_some();
+        // The keys combine the same way in any order; contradictions are errors.
+        match tls_mode.as_deref() {
+            Some("disable") if wants_tls_files => {
+                return Err(Error::Config(
+                    "tls=disable contradicts tls_ca / tls_cert".to_owned(),
+                ))
+            }
+            Some("disable") => {
+                self.tls = None;
+                return Ok(());
+            }
+            Some("insecure") if ca.is_some() => {
+                return Err(Error::Config(
+                    "tls=insecure skips verification, so tls_ca would be ignored".to_owned(),
+                ))
+            }
+            Some("insecure") => self.tls = Some(TlsConfig::danger_insecure()),
+            Some(_) => {
+                self.tls.get_or_insert_with(TlsConfig::default);
+            }
+            None if wants_tls_files => {
+                self.tls.get_or_insert_with(TlsConfig::default);
+            }
+            None => {}
+        }
+        if let Some(tls) = self.tls.as_mut() {
+            if ca.is_some() {
+                tls.ca_cert_pem = ca;
+            }
+            if client_cert.is_some() {
+                tls.client_cert_pem = client_cert;
+                tls.client_key_pem = client_key;
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Minimal percent-decoding for URL components (`%XX`).
-fn decode_pct(s: &str) -> String {
+/// A duration that must be more than zero.
+fn positive(key: &str, value: &str) -> Result<Duration> {
+    let duration = parse_duration(key, value)?;
+    if duration.is_zero() {
+        return Err(Error::Config(format!("{key} must be more than zero")));
+    }
+    Ok(duration)
+}
+
+/// Split `host[:port]`, where an IPv6 host is written in brackets (`[::1]:5678`).
+fn split_host_port(host_port: &str) -> Result<(&str, Option<&str>)> {
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        let (host, after) = bracketed
+            .split_once(']')
+            .ok_or_else(|| Error::Config(format!("unclosed [ in host {host_port:?}")))?;
+        return match after {
+            "" => Ok((host, None)),
+            port => port
+                .strip_prefix(':')
+                .map(|p| (host, Some(p)))
+                .ok_or_else(|| Error::Config(format!("unexpected {port:?} after the host"))),
+        };
+    }
+    match host_port.split_once(':') {
+        Some((host, port)) if !port.contains(':') => Ok((host, Some(port))),
+        Some(_) => Err(Error::Config(format!(
+            "an IPv6 host goes in brackets, as in [::1]:5678 (got {host_port:?})"
+        ))),
+        None => Ok((host_port, None)),
+    }
+}
+
+/// A duration in a URL: a number of seconds, or a number with `ms`, `s`, `min` or `h`.
+fn parse_duration(key: &str, value: &str) -> Result<Duration> {
+    let split = value
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(value.len());
+    let (digits, unit) = value.split_at(split);
+    let n: u64 = digits
+        .parse()
+        .map_err(|_| Error::Config(format!("{key}: invalid duration {value:?}")))?;
+    let duration = match unit {
+        "" | "s" => Duration::from_secs(n),
+        "ms" => Duration::from_millis(n),
+        "min" => n
+            .checked_mul(60)
+            .map(Duration::from_secs)
+            .unwrap_or(Duration::MAX),
+        "h" => n
+            .checked_mul(3600)
+            .map(Duration::from_secs)
+            .unwrap_or(Duration::MAX),
+        _ => {
+            return Err(Error::Config(format!(
+                "{key}: invalid duration {value:?} (use ms, s, min or h)"
+            )))
+        }
+    };
+    Ok(duration)
+}
+
+fn read_file(key: &str, path: &str) -> Result<Vec<u8>> {
+    std::fs::read(path).map_err(|e| Error::Config(format!("{key}: reading {path:?}: {e}")))
+}
+
+/// Percent-decoding for URL components (`%XX`). A `%` not followed by two hex digits is an error,
+/// as is a result that is not UTF-8.
+fn decode_pct(s: &str) -> Result<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(b);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%' {
+            let hex = bytes
+                .get(i + 1..i + 3)
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+                .ok_or_else(|| Error::Config("invalid percent-encoding in the URL".to_owned()))?;
+            out.push(hex);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out)
+        .map_err(|_| Error::Config("percent-encoding in the URL is not UTF-8".to_owned()))
 }
 
 /// One result row: its column values, plus a shared handle to the column names for by-name access.
@@ -261,6 +427,8 @@ pub struct Connection {
     backend_pid: u32,
     backend_secret: u32,
     stmt_counter: u64,
+    /// A COPY is under way: cleared by the `ReadyForQuery` that ends it.
+    copying: bool,
     /// The SQL and parameter type tags each named statement was last parsed with.
     parsed: std::collections::HashMap<String, (String, Vec<u8>)>,
     /// Statements [`Connection::prepare_cached`] keeps, by SQL, oldest first.
@@ -282,19 +450,30 @@ impl Connection {
 
     /// Open a connection from an explicit [`Config`].
     pub fn connect_config(config: &Config) -> Result<Self> {
+        let started = crate::trace::start();
+        let result = Self::connect_untraced(config);
+        crate::trace::connected(
+            &config.host,
+            config.port,
+            &config.database,
+            started,
+            &result,
+        );
+        result
+    }
+
+    fn connect_untraced(config: &Config) -> Result<Self> {
         let tcp = match config.connect_timeout {
-            Some(timeout) => {
-                let addrs: Vec<_> =
-                    std::net::ToSocketAddrs::to_socket_addrs(&(config.host.as_str(), config.port))?
-                        .collect();
-                let addr = addrs
-                    .first()
-                    .ok_or_else(|| Error::Config("could not resolve host".to_owned()))?;
-                TcpStream::connect_timeout(addr, timeout)?
-            }
+            // Every resolved address in turn, as a plain connect does.
+            Some(timeout) => connect_any(
+                (config.host.as_str(), config.port).to_socket_addrs()?,
+                timeout,
+            )?
+            .ok_or_else(|| Error::Config(format!("could not resolve host {:?}", config.host)))?,
             None => TcpStream::connect((config.host.as_str(), config.port))?,
         };
         tcp.set_nodelay(true).ok();
+        set_keepalive(&socket2::SockRef::from(&tcp), config.keepalive)?;
         let transport = build_transport(tcp, config)?;
         let mut conn = Self {
             stream: BufReader::new(transport),
@@ -305,6 +484,7 @@ impl Connection {
             backend_pid: 0,
             backend_secret: 0,
             stmt_counter: 0,
+            copying: false,
             parsed: std::collections::HashMap::new(),
             stmt_cache: std::collections::HashMap::new(),
             stmt_cache_order: VecDeque::new(),
@@ -313,10 +493,26 @@ impl Connection {
             broken: false,
         };
         conn.handshake(config)?;
+        conn.apply_session()?;
         Ok(conn)
     }
 
+    /// Apply the session settings the [`Config`] asks for. Run at connect, and again after a
+    /// pool resets the session.
+    pub(crate) fn apply_session(&mut self) -> Result<()> {
+        if let Some(sql) = session_sql(&self.cancel_target) {
+            self.query(&sql)?;
+        }
+        Ok(())
+    }
+
     fn send(&mut self, frame: &[u8]) -> Result<()> {
+        if self.broken {
+            return Err(Error::Protocol(
+                "the connection is broken (a read or write failed or a reply could not be read); open a new one"
+                    .to_owned(),
+            ));
+        }
         let sent = protocol::write_frame(self.stream.get_mut(), frame);
         if sent.is_err() {
             self.broken = true;
@@ -326,13 +522,14 @@ impl Connection {
 
     /// Read one frame off the wire, transparently buffering any asynchronous `NotificationResponse`
     /// (`LISTEN`/`NOTIFY`) frames. Because the server delivers notifications while the connection is
-    /// idle, a pending one can lead the next query's response — every read path goes through here so
+    /// idle, a pending one can lead the next query's response. Every read path goes through here so
     /// they are collected for `notifications()` rather than mistaken for an unexpected message.
     fn recv(&mut self) -> Result<Frame> {
         loop {
             let frame =
                 protocol::read_frame(&mut self.stream).inspect_err(|_| self.broken = true)?;
             if frame.kind == backend::READY {
+                self.copying = false;
                 if let Some(status) = TransactionStatus::from_ready(&frame.payload) {
                     self.txn_status = status;
                 }
@@ -357,7 +554,7 @@ impl Connection {
             .frame(frontend::STARTUP);
         self.send(&startup)?;
 
-        // Authentication: a single top-level message — either an immediate AuthOk (trust) or an
+        // Authentication: a single top-level message: either an immediate AuthOk (trust) or an
         // AuthSASL that begins SCRAM. `scram` drives the rest of the SASL exchange and consumes its
         // trailing AuthOk, so exactly one auth frame is read here before the post-auth stream.
         let frame = self.recv()?;
@@ -468,6 +665,13 @@ impl Connection {
 
     /// Run a simple (text) query with no parameters.
     pub fn query(&mut self, sql: &str) -> Result<QueryResult> {
+        let started = crate::trace::start();
+        let result = self.query_untraced(sql);
+        crate::trace::finished("query", sql, started, &result);
+        result
+    }
+
+    fn query_untraced(&mut self, sql: &str) -> Result<QueryResult> {
         let frame = Writer::new().str(sql).frame(frontend::QUERY);
         self.send(&frame)?;
         self.collect(true)
@@ -475,6 +679,13 @@ impl Connection {
 
     /// Run a query with positional `$1..$n` parameters (extended protocol; one-shot unnamed statement).
     pub fn query_params(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<QueryResult> {
+        let started = crate::trace::start();
+        let result = self.query_params_untraced(sql, params);
+        crate::trace::finished("query_params", sql, started, &result);
+        result
+    }
+
+    fn query_params_untraced(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<QueryResult> {
         let encoded: Vec<Option<Vec<u8>>> = params
             .iter()
             .map(|p| p.try_to_sql_text())
@@ -490,6 +701,13 @@ impl Connection {
     /// Prepare a statement once for repeated execution (extended protocol). Reuse it with
     /// [`Self::query_prepared`].
     pub fn prepare(&mut self, sql: &str) -> Result<Prepared> {
+        let started = crate::trace::start();
+        let result = self.prepare_untraced(sql);
+        crate::trace::finished("prepare", sql, started, &result);
+        result
+    }
+
+    fn prepare_untraced(&mut self, sql: &str) -> Result<Prepared> {
         self.stmt_counter += 1;
         let name = format!("nusadb_stmt_{}", self.stmt_counter);
         self.send(&parse_frame(&name, sql, &[]))?;
@@ -597,6 +815,17 @@ impl Connection {
         stmt: &Prepared,
         params: &[&dyn ToSql],
     ) -> Result<QueryResult> {
+        let started = crate::trace::start();
+        let result = self.query_prepared_untraced(stmt, params);
+        crate::trace::finished("query_prepared", stmt.sql(), started, &result);
+        result
+    }
+
+    fn query_prepared_untraced(
+        &mut self,
+        stmt: &Prepared,
+        params: &[&dyn ToSql],
+    ) -> Result<QueryResult> {
         let encoded: Vec<Option<Vec<u8>>> = params
             .iter()
             .map(|p| p.try_to_sql_text())
@@ -627,14 +856,21 @@ impl Connection {
     }
 
     /// Bulk-load a table via `COPY <table> FROM STDIN` (§12.1). Sends the COPY statement, then
-    /// streams `source`'s bytes — already in the server's text format (tab-delimited, `\N` for NULL,
-    /// matching the statement's `WITH` options) — as `CopyData` frames, finishing with `CopyDone`.
+    /// streams `source`'s bytes (already in the server's text format: tab-delimited, `\N` for NULL,
+    /// matching the statement's `WITH` options) as `CopyData` frames, finishing with `CopyDone`.
     /// Returns the number of rows loaded.
     ///
     /// On a read error from `source` the driver sends `CopyFail`, drains to `ReadyForQuery`, and
     /// returns the I/O error, leaving the connection usable. A COPY the server refuses (bad SQL, an
     /// RLS-protected table) surfaces as [`Error::Server`].
     pub fn copy_in<R: std::io::Read>(&mut self, sql: &str, source: &mut R) -> Result<u64> {
+        self.copying = true;
+        let loaded = self.copy_in_exchange(sql, source);
+        self.end_copy();
+        loaded
+    }
+
+    fn copy_in_exchange<R: std::io::Read>(&mut self, sql: &str, source: &mut R) -> Result<u64> {
         self.send(&Writer::new().str(sql).frame(frontend::QUERY))?;
         self.await_copy_start(backend::COPY_IN)?;
         let mut buf = vec![0u8; 64 * 1024];
@@ -659,9 +895,26 @@ impl Connection {
     }
 
     /// Bulk-export a table via `COPY <table> TO STDOUT` (§12.2). Sends the COPY statement, then
-    /// writes every `CopyData` chunk the server streams into `sink` (raw text-format bytes —
+    /// writes every `CopyData` chunk the server streams into `sink` (raw text-format bytes:
     /// tab-delimited, `\N` for NULL). Returns the number of rows exported.
+    ///
+    /// A failed write to `sink` ends the export part way; the connection is then broken.
     pub fn copy_out<W: std::io::Write>(&mut self, sql: &str, sink: &mut W) -> Result<u64> {
+        self.copying = true;
+        let exported = self.copy_out_exchange(sql, sink);
+        self.end_copy();
+        exported
+    }
+
+    /// A COPY that ended before the server's `ReadyForQuery` left the exchange part way.
+    fn end_copy(&mut self) {
+        if self.copying {
+            self.copying = false;
+            self.broken = true;
+        }
+    }
+
+    fn copy_out_exchange<W: std::io::Write>(&mut self, sql: &str, sink: &mut W) -> Result<u64> {
         self.send(&Writer::new().str(sql).frame(frontend::QUERY))?;
         self.await_copy_start(backend::COPY_OUT)?;
         loop {
@@ -764,7 +1017,7 @@ impl Connection {
         self.query("ROLLBACK").map(|_| ())
     }
 
-    /// Establish a savepoint in the open transaction (`SAVEPOINT name`) — a named marker you can
+    /// Establish a savepoint in the open transaction (`SAVEPOINT name`): a named marker you can
     /// later roll back to without ending the transaction.
     pub fn savepoint(&mut self, name: &str) -> Result<()> {
         self.query(&format!("SAVEPOINT {}", quote_identifier(name)))
@@ -803,7 +1056,7 @@ impl Connection {
     }
 
     /// Send a notification on `channel` with an optional `payload` (`NOTIFY channel[, 'payload']`).
-    /// Listeners on the same database — including this connection if it listens — receive it.
+    /// Listeners on the same database, including this connection if it listens, receive it.
     pub fn notify(&mut self, channel: &str, payload: Option<&str>) -> Result<()> {
         let sql = match payload {
             Some(p) => format!("NOTIFY {}, {}", quote_identifier(channel), quote_literal(p)),
@@ -813,7 +1066,7 @@ impl Connection {
     }
 
     /// Drain the notifications already received (buffered while reading other responses). Does not
-    /// touch the socket — call [`Connection::poll_notification`] to wait for new ones.
+    /// touch the socket; call [`Connection::poll_notification`] to wait for new ones.
     pub fn notifications(&mut self) -> Vec<Notification> {
         self.notifications.drain(..).collect()
     }
@@ -920,9 +1173,11 @@ impl Connection {
         self.broken
     }
 
-    /// Politely close the connection (`Terminate`). Errors are ignored — the socket closes regardless.
+    /// Politely close the connection (`Terminate`). Errors are ignored; the socket closes regardless.
     pub fn close(mut self) {
-        let _ = self.send(&Writer::new().frame(frontend::TERMINATE));
+        if !self.broken {
+            let _ = self.send(&Writer::new().frame(frontend::TERMINATE));
+        }
     }
 
     /// Drain the backend response stream until `ReadyForQuery`, assembling a [`QueryResult`].
@@ -1216,6 +1471,43 @@ impl Drop for RowStream<'_> {
     }
 }
 
+/// Connect to the first of `addrs` that answers within `timeout` each; `None` when there are none.
+fn connect_any(
+    addrs: impl Iterator<Item = std::net::SocketAddr>,
+    timeout: Duration,
+) -> Result<Option<TcpStream>> {
+    let mut last = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(tcp) => return Ok(Some(tcp)),
+            Err(e) => last = Some(e),
+        }
+    }
+    last.map_or(Ok(None), |e| Err(e.into()))
+}
+
+/// The statement that applies `config`'s session settings, if it asks for any.
+pub(crate) fn session_sql(config: &Config) -> Option<String> {
+    config
+        .statement_timeout
+        // Whole milliseconds, rounded up: a sub-millisecond timeout must not become `0` (no
+        // timeout at all).
+        .map(|t| {
+            format!(
+                "SET statement_timeout = '{}ms'",
+                t.as_nanos().div_ceil(1_000_000)
+            )
+        })
+}
+
+/// Turn TCP keepalive on with probes after `idle`, or leave the OS default for `None`.
+pub(crate) fn set_keepalive(socket: &socket2::SockRef<'_>, idle: Option<Duration>) -> Result<()> {
+    if let Some(idle) = idle {
+        socket.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(idle))?;
+    }
+    Ok(())
+}
+
 /// A connection's cancellation key, usable from another connection to abort an in-flight statement.
 #[derive(Debug, Clone)]
 pub struct CancelHandle {
@@ -1238,6 +1530,8 @@ impl CancelHandle {
                 database: String::new(),
                 connect_timeout: config.connect_timeout,
                 tls: config.tls.clone(),
+                keepalive: None,
+                statement_timeout: None,
             },
             pid,
             secret,
@@ -1269,7 +1563,7 @@ impl CancelHandle {
     }
 }
 
-/// Wrap a connected TCP socket in the configured [`Transport`] — plaintext, or (with the `tls`
+/// Wrap a connected TCP socket in the configured [`Transport`]: plaintext, or (with the `tls`
 /// feature) an implicit TLS 1.3 client stream handshaked before any frame is sent (§5.1).
 fn build_transport(tcp: TcpStream, config: &Config) -> Result<Transport> {
     let Some(tls) = &config.tls else {
@@ -1301,7 +1595,7 @@ pub(crate) fn quote_identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// Quotes a string as a SQL literal (`'…'`, doubling embedded `'`) — used for a `NOTIFY` payload so
+/// Quotes a string as a SQL literal (`'…'`, doubling embedded `'`), used for a `NOTIFY` payload so
 /// arbitrary text is sent safely.
 pub(crate) fn quote_literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
@@ -1318,7 +1612,7 @@ pub(crate) fn decode_notification(frame: &Frame) -> Result<Notification> {
 }
 
 pub(crate) fn bind_frame(portal: &str, statement: &str, params: &[Option<Vec<u8>>]) -> Vec<u8> {
-    // [portal][statement][params:Fields][fmt_count:u16=0] — empty format list ⇒ all columns text.
+    // [portal][statement][params:Fields][fmt_count:u16=0]; an empty format list means every column is text.
     Writer::new()
         .str(portal)
         .str(statement)
@@ -1353,4 +1647,64 @@ pub(crate) fn decode_error(payload: &[u8]) -> Error {
         .str()
         .unwrap_or_else(|_| "unknown server error".to_owned());
     Error::Server { code, message }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keepalive_is_set_on_the_socket() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let socket = socket2::SockRef::from(&tcp);
+        set_keepalive(&socket, None).unwrap();
+        assert!(!socket.keepalive().unwrap());
+        set_keepalive(&socket, Some(Duration::from_secs(42))).unwrap();
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(
+            socket.tcp_keepalive_time().unwrap(),
+            Duration::from_secs(42)
+        );
+    }
+
+    #[test]
+    fn a_connect_tries_each_address_until_one_answers() {
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let addrs = vec![closed, open.local_addr().unwrap()];
+        let tcp = connect_any(addrs.into_iter(), Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tcp.peer_addr().unwrap(), open.local_addr().unwrap());
+        assert!(connect_any(vec![closed].into_iter(), Duration::from_secs(2)).is_err());
+        assert!(connect_any(std::iter::empty(), Duration::from_secs(2))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn session_settings_render_as_one_statement() {
+        assert_eq!(session_sql(&Config::default()), None);
+        let config = Config {
+            statement_timeout: Some(Duration::from_secs(2)),
+            ..Config::default()
+        };
+        assert_eq!(
+            session_sql(&config).as_deref(),
+            Some("SET statement_timeout = '2000ms'")
+        );
+        let tiny = Config {
+            statement_timeout: Some(Duration::from_micros(500)),
+            ..Config::default()
+        };
+        assert_eq!(
+            session_sql(&tiny).as_deref(),
+            Some("SET statement_timeout = '1ms'"),
+            "a sub-millisecond timeout must not turn into none"
+        );
+    }
 }

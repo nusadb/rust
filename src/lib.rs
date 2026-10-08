@@ -1,10 +1,11 @@
-//! # nusadb — native Rust driver + ORM for NusaDB
+//! # nusadb: native Rust driver and ORM for NusaDB
 //!
-//! `nusadb` speaks the [Nusa Wire Protocol](../../../docs/wire-protocol.md) (`PROTOCOL_VERSION 1.1`)
-//! directly over TCP — no engine linkage, no C bindings, no async runtime. It is built for three
+//! `nusadb` speaks the [Nusa Wire Protocol](https://github.com/nusadb/nusadb/blob/master/docs/wire-protocol.md) (`PROTOCOL_VERSION 1.1`)
+//! directly over TCP, with no engine linkage and no C bindings (an async runtime only with the
+//! `async` feature). It is built for three
 //! things: **fast** (buffered framing, native value decoding, pooled connections), **stable**
 //! (no panics in the library path, bounds-checked decoding, constant-time SCRAM verification), and
-//! **complete** — because a driver is a SQL-text transport, it supports *every* query the server
+//! **complete**: because a driver is a SQL-text transport, it supports *every* query the server
 //! accepts: any DDL/DML/SELECT, joins, CTEs, window functions, subqueries, set-ops, transactions,
 //! stored procedures, and all 16 value types are decoded to native Rust.
 //!
@@ -54,6 +55,7 @@ mod pool;
 mod protocol;
 mod scram;
 mod tls;
+mod trace;
 mod transaction;
 mod transport;
 mod types;
@@ -70,7 +72,11 @@ pub mod orm;
 pub mod aio;
 
 #[cfg(feature = "async")]
+mod client;
+#[cfg(feature = "async")]
 pub use aio::{AsyncConnection, AsyncPool, AsyncPooled, AsyncRowStream};
+#[cfg(feature = "async")]
+pub use client::AsyncClient;
 
 pub use connection::{
     CancelHandle, Config, Connection, Notification, Prepared, QueryResult, Row, RowStream,

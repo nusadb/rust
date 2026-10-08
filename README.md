@@ -1,15 +1,15 @@
-# nusadb — native Rust driver + ORM for NusaDB
+# nusadb: native Rust driver and ORM for NusaDB
 
 `nusadb` is a fast, stable, dependency-light Rust client for NusaDB. It speaks the
-[Nusa Wire Protocol](../../docs/wire-protocol.md) (`PROTOCOL_VERSION 1.1`) directly over TCP — it
-does **not** link the engine, use C bindings, or pull in an async runtime.
+[Nusa Wire Protocol](https://github.com/nusadb/nusadb/blob/master/docs/wire-protocol.md) (`PROTOCOL_VERSION 1.1`) directly over TCP. It
+does **not** link the engine or use C bindings, and needs an async runtime only for the `async`
+feature.
 
-- **Fast** — buffered framing, native value decoding, pooled connections, `nodelay` sockets.
-- **Stable** — no panics in the library path, bounds-checked decoding, constant-time SCRAM
-  verification, explicit error type.
-- **Complete** — a driver is a SQL-text transport, so it supports **every query the server accepts**:
-  any DDL/DML/SELECT, joins, CTEs, window functions, subqueries, set-ops, transactions, stored
-  procedures/functions, and all 16 wire value types decoded to native Rust.
+Framing is buffered, values decode straight to Rust types, and sockets run with `nodelay`. The
+library path does not panic: decoding is bounds-checked and SCRAM verification is constant-time.
+Because a driver carries SQL text, it supports every query the server accepts, from DDL and DML to
+joins, CTEs, window functions, subqueries, set operations, transactions and stored procedures, and
+it decodes all 16 wire value types.
 
 > Standalone crate: it has its own `[workspace]`, so it builds and publishes independently of the
 > NusaDB engine workspace.
@@ -36,6 +36,7 @@ nusadb = "0.1"                                            # sync, plaintext (def
 | `uuid` | `UUID` as `uuid::Uuid` |
 | `json` | `JSON` as `serde_json::Value`, or any serde type through `nusadb::Json<T>` |
 | `decimal` | `NUMERIC` as `rust_decimal::Decimal` |
+| `tracing` | a `DEBUG` event per statement and connect through `tracing` |
 
 ## Quick start
 
@@ -54,6 +55,40 @@ for row in &result.rows {
     println!("{id}: {name}");
 }
 # Ok::<(), nusadb::Error>(())
+```
+
+## Connection settings
+
+A URL carries everything; `Config` holds the same settings as fields.
+
+```text
+nusadb://user:password@host:5678/database?statement_timeout=30s&keepalive=60s
+nusadb://app@[::1]:5678/shop                       IPv6 hosts go in brackets
+nusadbs://app@db.example.com/shop                  TLS, verified against the public roots
+```
+
+| URL key | `Config` field | meaning |
+| --- | --- | --- |
+| `connect_timeout` | `connect_timeout` | give up connecting after this long (each address of the host is tried) |
+| `statement_timeout` | `statement_timeout` | the server cancels a statement that runs longer (SQLSTATE `57014`) |
+| `keepalive` | `keepalive` | TCP keepalive probes after this much idle time, so a dead peer is noticed |
+| `tls` | `tls` | `disable`, `require` (public roots) or `insecure` (no verification; tests only) |
+| `tls_ca` | `tls.ca_cert_pem` | PEM file of CA certificates to trust instead of the public roots |
+| `tls_cert`, `tls_key` | `tls.client_cert_pem`, `tls.client_key_pem` | client certificate and key, for a server that requires one |
+
+Durations are seconds (`30`) or carry a unit (`500ms`, `30s`, `5min`, `1h`). Percent-encode reserved
+characters in the user, password and database. An unknown key is an error, not ignored. The
+statement timeout is set again whenever a pool resets a returned connection.
+
+Building a `Config` in code, start from `Config::default()` (or a parsed URL) and set the fields
+you need, so new settings in later releases keep their defaults:
+
+```rust
+let config = Config {
+    host: "db.internal".to_owned(),
+    statement_timeout: Some(Duration::from_secs(30)),
+    ..Config::default()
+};
 ```
 
 ## Parameters & types
@@ -226,7 +261,7 @@ options.
 ## ORM / query builder
 
 A thin, native builder (double-quoted identifiers, `$n` params, constant `LIMIT`/`OFFSET`,
-`RETURNING *`). Covers the full SELECT surface — `DISTINCT`, joins, comparison/`IN`/`LIKE`/
+`RETURNING *`). Covers the full SELECT surface: `DISTINCT`, joins, comparison/`IN`/`LIKE`/
 `BETWEEN`/`NULL` predicates, `GROUP BY` + `HAVING`, set operations (`UNION`/`INTERSECT`/`EXCEPT`),
 and aggregate terminals. Drop to raw SQL any time.
 
@@ -241,7 +276,7 @@ let rows = Select::from("users")
     .filter("id", 3_i64)
     .order_by("id", false)
     .limit(10)
-    .offset(20)         // pagination — constant OFFSET, inlined for the server
+    .offset(20)         // pagination: a constant OFFSET, inlined for the server
     .fetch(&mut conn)?;
 
 // DISTINCT, joins (inner/left/right/full/cross), and aggregate terminals.
@@ -269,8 +304,17 @@ let combined = Select::from("a").columns(&["id"])
     .order_by("id", false)
     .fetch(&mut conn)?;
 
+// Update and Delete take the same predicates as Select.
 Update::table("users").set("name", "carol2").filter("id", 3_i64).run(&mut conn)?;
-Delete::from("users").filter("id", 3_i64).run(&mut conn)?;
+Delete::from("users").lt("last_seen", cutoff).is_null("email").run(&mut conn)?;
+
+// Insert or update on a key conflict; an Insert with no set() inserts the column defaults.
+Insert::into("users")
+    .set("id", 3_i64)
+    .set("name", "carol")
+    .on_conflict_update(&["id"], &["name"])
+    .run(&mut conn)?;
+Insert::into("visits").on_conflict_do_nothing(&[]).run(&mut conn)?;
 
 // Map rows into your own structs:
 struct User { id: i64, name: String }
@@ -281,6 +325,19 @@ impl FromRow for User {
 }
 let users: Vec<User> = Select::from("users").fetch_as(&mut conn)?;
 ```
+
+Names may be qualified: `Select::from("app.users").columns(&["users.id"])` quotes each part on its
+own; write a part in double quotes to keep a dot inside it (`"\"odd.name\""`). An `Update` with no
+`set` is refused rather than sent.
+
+The aggregate terminals ignore `ORDER BY`, `LIMIT` and `OFFSET`. On a query with `DISTINCT`,
+`GROUP BY`, `HAVING` or set operations they run over its result rows, so `count` counts the distinct
+rows or the groups. Parameters convert from `bool`, every integer type, `f32`/`f64`, strings, bytes,
+`Option<T>`, and with their features the `chrono`, `uuid`, `rust_decimal` and `serde_json` types.
+
+With the `async` feature every terminal has an `_async` twin taking an `AsyncConnection`:
+`fetch_async`, `fetch_as_async`, `fetch_one_async`, `count_async` (and the other aggregates), and
+`run_async` on `Insert`, `Update` and `Delete`.
 
 ## TLS (feature `tls`)
 
@@ -299,8 +356,14 @@ let mut cfg = Config::from_url("nusadb://app@db.internal:5678/nusadb")?;
 cfg.tls = Some(TlsConfig::with_ca_pem(std::fs::read("ca.pem")?));
 let mut conn = Connection::connect_config(&cfg)?;
 
-// Dev only — skip verification (never in production):
+// Dev only: skip verification (never in production):
 cfg.tls = Some(TlsConfig::danger_insecure());
+
+// A server started with a client CA requires a client certificate:
+cfg.tls = Some(
+    TlsConfig::with_ca_pem(std::fs::read("ca.pem")?)
+        .with_client_cert(std::fs::read("client.pem")?, std::fs::read("client-key.pem")?),
+);
 # Ok::<(), nusadb::Error>(())
 ```
 
@@ -327,9 +390,39 @@ let _ = c.query("SELECT 1").await?;
 # Ok(()) }
 ```
 
+An async call that is cancelled part way (dropped by a timeout or `select!`) leaves its
+`AsyncConnection` broken, and a pool drops it rather than hand it out again.
+
+### One connection for many tasks
+
+`AsyncClient` is a cloneable handle to one connection. Calls from any number of tasks go out back
+to back without waiting for earlier replies (pipelining), and each caller gets its own reply. A
+caller that stops waiting does not disturb the others: its reply is read and dropped.
+
+```rust
+# async fn demo() -> nusadb::Result<()> {
+use nusadb::AsyncClient;
+
+let client = AsyncClient::connect("nusadb://nusadb-root@127.0.0.1:5678/nusadb").await?;
+let (a, b) = tokio::join!(
+    client.query_params("SELECT name FROM users WHERE id = $1", &[&1_i64]),
+    client.query("SELECT count(*) FROM orders"),
+);
+# Ok(()) }
+```
+
+The session is shared too, so a transaction, `SET` or `LISTEN` affects every task on that client.
+Run transactions on an `AsyncConnection` or a pooled one.
+
+## Tracing (feature `tracing`)
+
+Each statement and connect emits one `DEBUG` event with target `nusadb`: the operation, the SQL
+text, the time it took, and on failure the error and its SQLSTATE. Parameter values are never
+recorded. Note that the SQL text itself is, so keep values out of it (bind them as parameters).
+
 ## Authentication
 
-- **Trust** (dev/local): no password — pass `password: None`.
+- **Trust** (dev/local): no password, so pass `password: None`.
 - **SCRAM-SHA-256** (RFC 7677): set `password`; the driver runs the full SASL exchange and verifies
   the server's signature in constant time (mutual auth).
 
@@ -343,7 +436,7 @@ handle.cancel()?;
 
 ## Bulk load / export (`COPY`)
 
-`copy_in` / `copy_out` stream the [`COPY` sub-protocol](../../docs/wire-protocol.md) — one round-trip
+`copy_in` / `copy_out` stream the [`COPY` sub-protocol](https://github.com/nusadb/nusadb/blob/master/docs/wire-protocol.md), one round trip
 for the whole dataset instead of a row per insert. You write the `COPY` statement (with any
 `WITH (...)` options) and move bytes in the server's text format: tab-delimited fields, `\N` for
 SQL `NULL`, newline per row.
@@ -363,7 +456,7 @@ let exported = conn.copy_out("COPY users TO STDOUT", &mut out)?;
 ```
 
 If the source fails mid-load the driver sends `CopyFail`, and a `COPY` the server refuses (bad SQL,
-an RLS-protected table) returns an error — either way the connection is left ready for the next
+an RLS-protected table) returns an error. Either way the connection is left ready for the next
 statement. `AsyncConnection` exposes the same `copy_in` / `copy_out` over Tokio (an `AsyncRead`
 source, an `AsyncWrite` sink) with the `async` feature.
 
@@ -372,10 +465,11 @@ source, an `AsyncWrite` sink) with the `async` feature.
 Supported today: trust + SCRAM auth, **TLS 1.3** (feature `tls`), simple & extended
 (parameterized/prepared) queries, a per-connection statement cache, streamed results, all value
 types, transactions (closure or guard, isolation levels, savepoints), SQLSTATE error helpers,
-connection pooling with timeouts and cleanup on return, cancellation, **`COPY` FROM/TO** (bulk load/export, sync **and** async), the ORM
+connection pooling with timeouts and cleanup on return, a shared pipelined async client,
+statement timeouts, TCP keepalive, client certificates, `tracing` events, cancellation, **`COPY` FROM/TO** (bulk load/export, sync **and** async), the ORM
 builders, and a full **async** API on Tokio (features `async` / `async-tls`).
 
-Not yet: binary result formats (text is used throughout — lossless for every type). An additive
+Not yet: binary result formats (text is used throughout, and is lossless for every type). An additive
 follow-up; it does not change the surface above.
 
 ## Testing

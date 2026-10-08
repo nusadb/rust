@@ -15,7 +15,7 @@ pub(crate) enum Transport {
 }
 
 impl Transport {
-    /// The underlying TCP socket — used to set a read timeout for the notification poll path
+    /// The underlying TCP socket, used to set a read timeout for the notification poll path
     /// (`poll_notification`). For TLS it is the socket beneath the rustls stream.
     pub(crate) fn tcp(&self) -> &TcpStream {
         match self {

@@ -68,39 +68,49 @@ impl Server {
 
     /// Boot the server with extra CLI args (e.g. `--auth-user USER:PASSWORD` to require SCRAM).
     fn start_with(bin: &PathBuf, extra_args: &[&str]) -> Self {
-        let port = free_port();
-        let uniq = UNIQ.fetch_add(1, Ordering::SeqCst);
-        let data_dir =
-            std::env::temp_dir().join(format!("turbo_it_{}_{}", std::process::id(), uniq));
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let child = Command::new(bin)
-            .args([
-                "--listen",
-                &format!("127.0.0.1:{port}"),
-                "--data-dir",
-                data_dir.to_str().unwrap(),
-            ])
-            .args(extra_args)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn nusadb-server");
-        let server = Self {
-            child,
-            port,
-            data_dir,
-        };
-        server.wait_ready();
-        server
+        // The port is free when picked but not reserved, so a test running alongside can take it
+        // first; this server then fails to bind and exits. Seeing that, start again on another.
+        for _ in 0..5 {
+            let port = free_port();
+            let uniq = UNIQ.fetch_add(1, Ordering::SeqCst);
+            let data_dir =
+                std::env::temp_dir().join(format!("turbo_it_{}_{}", std::process::id(), uniq));
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let child = Command::new(bin)
+                .args([
+                    "--listen",
+                    &format!("127.0.0.1:{port}"),
+                    "--data-dir",
+                    data_dir.to_str().unwrap(),
+                ])
+                .args(extra_args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn nusadb-server");
+            let mut server = Self {
+                child,
+                port,
+                data_dir,
+            };
+            if server.wait_ready() {
+                return server;
+            }
+        }
+        panic!("nusadb-server did not start");
     }
 
-    fn wait_ready(&self) {
+    /// Wait until the port answers and this server, not another, is the one listening on it.
+    fn wait_ready(&mut self) -> bool {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
+            if self.child.try_wait().unwrap().is_some() {
+                return false;
+            }
             if TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
                 // Give the listener a beat to finish binding before the first real frame.
                 std::thread::sleep(Duration::from_millis(150));
-                return;
+                return self.child.try_wait().unwrap().is_none();
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -116,6 +126,7 @@ impl Server {
             database: "nusadb".to_owned(),
             connect_timeout: Some(Duration::from_secs(5)),
             tls: None,
+            ..Config::default()
         }
     }
 }
@@ -459,7 +470,7 @@ fn end_to_end() {
 /// Proves the driver transports the full SELECT surface (ORDER BY / DISTINCT / LIMIT / windows /
 /// CTE / subquery / set ops / every JOIN flavour / LATERAL) to a real server via the raw text query
 /// API. The driver is a SQL-text transport, so any query the server accepts decodes back as typed
-/// rows — this guards that none of those shapes regress at the wire/decode boundary.
+/// rows; this guards that none of those shapes regress at the wire/decode boundary.
 #[test]
 fn query_surface() {
     let Some(bin) = server_binary() else {
@@ -599,7 +610,7 @@ fn scram_auth() {
     };
     let server = Server::start_with(&bin, &["--auth-user", "turbo:s3cret"]);
 
-    // Correct password authenticates and the connection is immediately usable — this is the path
+    // Correct password authenticates and the connection is immediately usable; this is the path
     // that failed with "unexpected message 'K' during auth" before the fix.
     let mut good = server.config();
     good.password = Some("s3cret".to_owned());
@@ -638,6 +649,216 @@ fn config_url_parsing() {
     assert_eq!(bare.port, 5678);
 
     assert!(Config::from_url("other://x").is_err());
+
+    // IPv6 in brackets, with and without a port; a bare IPv6 host is refused.
+    let v6 = Config::from_url("nusadb://[::1]:7000/db").unwrap();
+    assert_eq!((v6.host.as_str(), v6.port), ("::1", 7000));
+    let v6 = Config::from_url("nusadb://[fe80::1]/db").unwrap();
+    assert_eq!((v6.host.as_str(), v6.port), ("fe80::1", 5678));
+    assert!(Config::from_url("nusadb://::1:7000/db").is_err());
+    assert!(Config::from_url("nusadb://[::1/db").is_err());
+
+    // Percent-encoding: reserved characters, an `@` in the password, and malformed escapes are
+    // errors rather than panics.
+    let enc = Config::from_url("nusadb://a%40b:p@ss%2Fw@h/my%20db").unwrap();
+    assert_eq!(enc.user, "a@b");
+    assert_eq!(enc.password.as_deref(), Some("p@ss/w"));
+    assert_eq!(enc.database, "my db");
+    assert_eq!(
+        Config::from_url("nusadb://u:%E2%9C%93@h/db")
+            .unwrap()
+            .password
+            .as_deref(),
+        Some("\u{2713}")
+    );
+    for bad in [
+        "nusadb://u:%é@h/db",
+        "nusadb://u:%4@h/db",
+        "nusadb://u:%zz@h/db",
+        "nusadb://u:%ff@h/db",
+    ] {
+        assert!(Config::from_url(bad).is_err(), "{bad}");
+    }
+    assert_eq!(
+        Config::from_url("nusadb://u:ab%41@h")
+            .unwrap()
+            .password
+            .as_deref(),
+        Some("abA")
+    );
+
+    // Query parameters.
+    let q =
+        Config::from_url("nusadb://h/db?connect_timeout=5&statement_timeout=1500ms&keepalive=2min")
+            .unwrap();
+    assert_eq!(q.database, "db");
+    assert_eq!(q.connect_timeout, Some(Duration::from_secs(5)));
+    assert_eq!(q.statement_timeout, Some(Duration::from_millis(1500)));
+    assert_eq!(q.keepalive, Some(Duration::from_secs(120)));
+    assert!(Config::from_url("nusadb://h/db?statement_timeout=fast").is_err());
+    assert!(Config::from_url("nusadb://h/db?nope=1").is_err());
+    assert!(Config::from_url("nusadbs://h/db?tls=disable")
+        .unwrap()
+        .tls
+        .is_none());
+    assert!(Config::from_url("nusadb://h/db?tls=require")
+        .unwrap()
+        .tls
+        .is_some());
+    assert!(
+        Config::from_url("nusadb://h/db?tls=insecure")
+            .unwrap()
+            .tls
+            .unwrap()
+            .danger_accept_invalid_certs
+    );
+    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let ca = data.join("client-ca.pem");
+    let cert = data.join("client-cert.pem");
+    let key = data.join("client-key.pem");
+    let files = Config::from_url(&format!(
+        "nusadb://h/db?tls_ca={}&tls_cert={}&tls_key={}",
+        ca.display(),
+        cert.display(),
+        key.display()
+    ))
+    .unwrap();
+    let tls = files.tls.unwrap();
+    assert_eq!(tls.ca_cert_pem.unwrap(), std::fs::read(&ca).unwrap());
+    assert_eq!(tls.client_cert_pem.unwrap(), std::fs::read(&cert).unwrap());
+    assert_eq!(tls.client_key_pem.unwrap(), std::fs::read(&key).unwrap());
+    assert!(Config::from_url(&format!("nusadb://h/db?tls_cert={}", cert.display())).is_err());
+
+    // The TLS keys mean the same in any order, and contradictions are errors.
+    let ca_param = format!("tls_ca={}", ca.display());
+    for query in [
+        format!("tls=disable&{ca_param}"),
+        format!("{ca_param}&tls=disable"),
+        format!("{ca_param}&tls=insecure"),
+        format!("tls=insecure&{ca_param}"),
+    ] {
+        assert!(
+            Config::from_url(&format!("nusadb://h/db?{query}")).is_err(),
+            "{query}"
+        );
+    }
+    for query in [
+        format!("tls=require&{ca_param}"),
+        format!("{ca_param}&tls=require"),
+    ] {
+        let tls = Config::from_url(&format!("nusadb://h/db?{query}"))
+            .unwrap()
+            .tls
+            .unwrap();
+        assert!(
+            tls.ca_cert_pem.is_some() && !tls.danger_accept_invalid_certs,
+            "{query}"
+        );
+    }
+    assert!(Config::from_url("nusadb://h/db?connect_timeout=0").is_err());
+    assert!(Config::from_url("nusadb://h/db?keepalive=0").is_err());
+    assert_eq!(
+        Config::from_url("nusadb://h/db?statement_timeout=0")
+            .unwrap()
+            .statement_timeout,
+        Some(Duration::ZERO)
+    );
+    // An error about the URL does not repeat the password.
+    let err = Config::from_url("nusadb://u:hunter2%zz@h/db")
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("hunter2"), "{err}");
+    assert!(Config::from_url("nusadb://h/db?tls_ca=/no/such/file").is_err());
+}
+
+#[test]
+fn statement_timeout_from_the_config_survives_a_pool_reset() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let config = Config {
+        statement_timeout: Some(Duration::from_millis(150)),
+        keepalive: Some(Duration::from_secs(30)),
+        ..server.config()
+    };
+    let slow = "SELECT count(*) FROM generate_series(1, 30000000) AS g(i)";
+    let mut conn = Connection::connect_config(&config).unwrap();
+    assert_eq!(text(&mut conn, "SHOW statement_timeout"), "150ms");
+    let err = conn.query(slow).unwrap_err();
+    assert!(err.is_cancelled(), "{err:?}");
+
+    let pool = Pool::with_options(config, PoolOptions::new(1));
+    drop(pool.get().unwrap());
+    let mut conn = pool.get().unwrap();
+    assert_eq!(text(&mut conn, "SHOW statement_timeout"), "150ms");
+}
+
+#[test]
+fn a_connect_timeout_tries_every_address_of_the_host() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    // The server listens on 127.0.0.1 only; `localhost` may resolve to ::1 first.
+    let config = Config {
+        host: "localhost".to_owned(),
+        connect_timeout: Some(Duration::from_secs(2)),
+        ..server.config()
+    };
+    let mut conn = Connection::connect_config(&config).unwrap();
+    assert_eq!(count(&mut conn, "SELECT 1"), 1);
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn a_client_certificate_reaches_a_server_that_requires_one() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let path = |name: &str| data.join(name).to_str().unwrap().to_owned();
+    let server = Server::start_with(
+        &bin,
+        &[
+            "--tls-cert",
+            &path("localhost-cert.pem"),
+            "--tls-key",
+            &path("localhost-key.pem"),
+            "--tls-client-ca",
+            &path("client-ca.pem"),
+        ],
+    );
+    let without = Config {
+        tls: Some(nusadb::TlsConfig::danger_insecure()),
+        ..server.config()
+    };
+    assert!(
+        Connection::connect_config(&without).is_err(),
+        "no client certificate"
+    );
+
+    let with = Config {
+        tls: Some(nusadb::TlsConfig::danger_insecure().with_client_cert(
+            std::fs::read(path("client-cert.pem")).unwrap(),
+            std::fs::read(path("client-key.pem")).unwrap(),
+        )),
+        ..server.config()
+    };
+    let mut conn = Connection::connect_config(&with).unwrap();
+    assert_eq!(count(&mut conn, "SELECT 1"), 1);
+
+    let url = format!(
+        "nusadb://turbo@127.0.0.1:{}/nusadb?tls=insecure&tls_cert={}&tls_key={}",
+        server.port,
+        path("client-cert.pem"),
+        path("client-key.pem")
+    );
+    let mut conn = Connection::connect(&url).unwrap();
+    assert_eq!(count(&mut conn, "SELECT 2"), 2);
 }
 
 #[test]
@@ -1329,4 +1550,151 @@ fn notification_poll_timeout_keeps_the_connection() {
         .is_none());
     assert!(!conn.is_broken());
     assert_eq!(count(&mut conn, "SELECT 5"), 5);
+}
+
+/// A reader or writer that fails on first use.
+struct Failing;
+
+impl std::io::Read for Failing {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("source failed"))
+    }
+}
+
+impl std::io::Write for Failing {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("sink failed"))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn copy_cut_short_breaks_the_connection_and_a_failed_source_does_not() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let pool = Pool::with_options(server.config(), PoolOptions::new(1));
+    let mut conn = pool.get().unwrap();
+    conn.execute("CREATE TABLE c (id INT NOT NULL, PRIMARY KEY (id))")
+        .unwrap();
+    conn.execute("INSERT INTO c SELECT i FROM generate_series(1, 5000) AS g(i)")
+        .unwrap();
+
+    // The source fails: the driver ends the COPY with the server, and the connection stays usable.
+    assert!(conn.copy_in("COPY c FROM STDIN", &mut Failing).is_err());
+    assert!(!conn.is_broken());
+    assert_eq!(count(&mut conn, "SELECT count(*) FROM c"), 5000);
+
+    // The sink fails part way through an export: the rest is left unread, so the connection is
+    // broken and the pool does not hand it out again.
+    assert!(conn.copy_out("COPY c TO STDOUT", &mut Failing).is_err());
+    assert!(conn.is_broken());
+    let err = conn.query("SELECT 1").unwrap_err();
+    assert!(
+        err.is_connection_error() && err.to_string().contains("is broken"),
+        "a broken connection refuses statements rather than read the leftover reply: {err:?}"
+    );
+    drop(conn);
+    assert_eq!(pool.size(), 0);
+    let mut conn = pool.get().unwrap();
+    assert_eq!(count(&mut conn, "SELECT 4"), 4);
+}
+
+#[test]
+fn orm_against_the_server() {
+    let Some(bin) = server_binary() else {
+        eprintln!("SKIP: nusadb-server binary not found");
+        return;
+    };
+    let server = Server::start(&bin);
+    let mut conn = Connection::connect_config(&server.config()).unwrap();
+    conn.execute("CREATE SCHEMA app").unwrap();
+    conn.execute(
+        "CREATE TABLE app.users (id INT NOT NULL DEFAULT 100, name TEXT, city TEXT, PRIMARY KEY (id))",
+    )
+    .unwrap();
+
+    // Qualified table, defaults, and both conflict forms.
+    Insert::into("app.users").run(&mut conn).unwrap();
+    for (id, name, city) in [
+        (1_i64, "ann", "Medan"),
+        (2, "bob", "Bandung"),
+        (3, "cy", "Bandung"),
+    ] {
+        Insert::into("app.users")
+            .set("id", id)
+            .set("name", name)
+            .set("city", city)
+            .run(&mut conn)
+            .unwrap();
+    }
+    let skipped = Insert::into("app.users")
+        .set("id", 1_i64)
+        .set("name", "dup")
+        .on_conflict_do_nothing(&["id"])
+        .run(&mut conn)
+        .unwrap();
+    assert_eq!(skipped.affected(), 0);
+    let upserted = Insert::into("app.users")
+        .set("id", 1_i64)
+        .set("name", "anna")
+        .on_conflict_update(&["id"], &["name"])
+        .returning()
+        .run(&mut conn)
+        .unwrap();
+    assert_eq!(
+        upserted.rows[0].get_by_name::<String>("name").unwrap(),
+        "anna"
+    );
+
+    // Qualified columns, and aggregates over grouped and distinct queries.
+    let users = Select::from("app.users");
+    assert_eq!(users.count(&mut conn).unwrap(), 4);
+    let cities = Select::from("app.users")
+        .columns(&["users.city"])
+        .distinct();
+    assert_eq!(
+        cities.count(&mut conn).unwrap(),
+        3,
+        "Medan, Bandung and NULL"
+    );
+    let groups = Select::from("app.users")
+        .select_raw(&["city", "count(*) AS n"])
+        .is_not_null("users.city")
+        .group_by(&["city"]);
+    assert_eq!(groups.count(&mut conn).unwrap(), 2);
+    let both = Select::from("app.users")
+        .columns(&["id"])
+        .lt("id", 3_i64)
+        .union(
+            Select::from("app.users")
+                .columns(&["id"])
+                .filter("id", 100_i64),
+        );
+    assert_eq!(both.sum("id", &mut conn).unwrap(), Some(Value::Int(103)));
+    let ci = Select::from("app.users").ilike("users.name", "ANNA");
+    assert_eq!(ci.count(&mut conn).unwrap(), 1);
+
+    // Update and Delete with the full predicate set; an Update without a set is refused.
+    let moved = Update::table("app.users")
+        .set("city", "Jakarta")
+        .where_in("id", &[2_i64, 3])
+        .gte("id", 3_i64)
+        .run(&mut conn)
+        .unwrap();
+    assert_eq!(moved.affected(), 1);
+    assert!(Update::table("app.users")
+        .filter("id", 1_i64)
+        .run(&mut conn)
+        .is_err());
+    let gone = Delete::from("app.users")
+        .is_null("city")
+        .run(&mut conn)
+        .unwrap();
+    assert_eq!(gone.affected(), 1);
+    assert_eq!(Select::from("app.users").count(&mut conn).unwrap(), 3);
 }
