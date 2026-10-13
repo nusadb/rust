@@ -295,8 +295,10 @@ fn clean_session(conn: &mut Connection, reset: bool) -> bool {
     {
         return false;
     }
-    // Notifications delivered for the last user are not the next user's.
+    // Notifications and notices delivered for the last user are not the next user's, and nor is
+    // the notice handler the last user set.
     let _ = conn.notifications();
+    conn.reset_notices();
     true
 }
 

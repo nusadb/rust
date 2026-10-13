@@ -186,3 +186,563 @@ async fn a_shared_client_finishes_a_dropped_stream_first() {
         "Sync, then the client's statement"
     );
 }
+
+// ---- a general scripted peer, for the 0.1.2 protocol paths ----
+
+/// One accepted connection, read and written a frame at a time.
+struct Peer {
+    s: TcpStream,
+    /// The protocol minor the client asked for in its Startup.
+    minor: u16,
+}
+
+impl Peer {
+    fn read(&mut self) -> (u8, Vec<u8>) {
+        let mut header = [0_u8; 5];
+        self.s.read_exact(&mut header).unwrap();
+        let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+        let mut payload = vec![0_u8; len - 5];
+        self.s.read_exact(&mut payload).unwrap();
+        (header[0], payload)
+    }
+
+    /// Read until `kind` arrives, returning every message seen (that one included).
+    fn read_through(&mut self, kind: u8) -> Vec<(u8, Vec<u8>)> {
+        let mut seen = Vec::new();
+        loop {
+            let msg = self.read();
+            let done = msg.0 == kind;
+            seen.push(msg);
+            if done {
+                return seen;
+            }
+        }
+    }
+
+    fn send(&mut self, kind: u8, payload: &[u8]) {
+        self.s.write_all(&frame(kind, payload)).unwrap();
+    }
+
+    fn complete(&mut self, tag: &str) {
+        self.send(b'C', &str_field(tag));
+    }
+
+    fn ready(&mut self, status: u8) {
+        self.send(b'Z', &[status]);
+    }
+
+    fn notice(&mut self, severity: &str, code: &str, message: &str) {
+        let mut payload = str_field(severity);
+        payload.extend_from_slice(&str_field(code));
+        payload.extend_from_slice(&str_field(message));
+        self.send(b'N', &payload);
+    }
+
+    fn error(&mut self, code: &str, message: &str) {
+        let mut payload = str_field(code);
+        payload.extend_from_slice(&str_field(message));
+        self.send(b'E', &payload);
+    }
+
+    /// A one-column typed row description.
+    fn typed_column(&mut self, name: &str, tag: u8) {
+        let mut payload = 1_u16.to_be_bytes().to_vec();
+        payload.extend_from_slice(&str_field(name));
+        payload.push(tag);
+        self.send(b'y', &payload);
+    }
+
+    fn row(&mut self, fields: &[Option<&str>]) {
+        let mut payload = (fields.len() as u16).to_be_bytes().to_vec();
+        for field in fields {
+            match field {
+                None => payload.push(0),
+                Some(text) => {
+                    payload.push(1);
+                    payload.extend_from_slice(&str_field(text));
+                }
+            }
+        }
+        self.send(b'D', &payload);
+    }
+}
+
+/// The name in a Parse payload.
+fn parse_name(payload: &[u8]) -> String {
+    let len = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    String::from_utf8(payload[4..4 + len].to_vec()).unwrap()
+}
+
+/// The SQL of a Query payload.
+fn query_text(payload: &[u8]) -> String {
+    parse_name(payload)
+}
+
+/// Serve one connection: accept the startup (trust), then hand the peer to `script`.
+fn serve(script: impl FnOnce(&mut Peer) + Send + 'static) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut peer = Peer { s, minor: 0 };
+        let (kind, startup) = peer.read();
+        assert_eq!(kind, b'S');
+        peer.minor = u16::from_be_bytes([startup[6], startup[7]]);
+        peer.send(b'R', &0_u32.to_be_bytes());
+        // A notice during the handshake is collected like any other.
+        if peer.minor >= 3 {
+            peer.notice("NOTICE", "00000", "welcome");
+        }
+        peer.ready(b'I');
+        script(&mut peer);
+    });
+    port
+}
+
+#[test]
+fn arrays_from_a_minor_1_server_still_decode() {
+    let (tx, rx) = mpsc::channel();
+    let port = serve(move |peer| {
+        tx.send(peer.minor).unwrap();
+        peer.read_through(b'Q');
+        // A 1.1 server: the plain ARRAY tag, no element type.
+        peer.typed_column("a", 0x0F);
+        peer.row(&[Some("{1,NULL,3}")]);
+        peer.complete("SELECT 1");
+        peer.ready(b'I');
+        peer.read_through(b'Q');
+        // A 1.0 server: no types at all.
+        let mut untyped = 1_u16.to_be_bytes().to_vec();
+        untyped.extend_from_slice(&str_field("a"));
+        peer.send(b'T', &untyped);
+        peer.row(&[Some("{4,5}")]);
+        peer.complete("SELECT 1");
+        peer.ready(b'I');
+        let _ = peer.read();
+    });
+    let mut conn = Connection::connect_config(&config(port)).unwrap();
+    assert_eq!(rx.recv().unwrap(), 3, "the driver asks for minor 3");
+    let typed = conn.query("SELECT a").unwrap();
+    assert_eq!(typed.column_types, [nusadb::TypeTag::Array]);
+    assert_eq!(
+        typed.rows[0].get::<Vec<Option<i64>>>(0).unwrap(),
+        vec![Some(1), None, Some(3)]
+    );
+    assert_eq!(
+        typed.rows[0].value(0).unwrap().array_elements().unwrap(),
+        vec![
+            nusadb::Value::Text("1".to_owned()),
+            nusadb::Value::Null,
+            nusadb::Value::Text("3".to_owned())
+        ]
+    );
+    let untyped = conn.query("SELECT a").unwrap();
+    assert_eq!(untyped.rows[0].get::<Vec<i64>>(0).unwrap(), vec![4, 5]);
+}
+
+/// Answer one extended-query exchange (through its Sync) with a single INT row, and return the
+/// message kinds and the name of any Parse.
+fn answer_extended(peer: &mut Peer) -> (Vec<u8>, Option<String>) {
+    let seen = peer.read_through(b'Y');
+    let kinds: Vec<u8> = seen.iter().map(|m| m.0).collect();
+    let name = seen.iter().find(|m| m.0 == b'P').map(|m| parse_name(&m.1));
+    if kinds.contains(&b'P') {
+        peer.send(b'1', &[]);
+    }
+    peer.send(b'2', &[]);
+    peer.typed_column("n", 0x02);
+    peer.row(&[Some("1")]);
+    peer.complete("SELECT 1");
+    peer.ready(b'I');
+    (kinds, name)
+}
+
+#[test]
+fn repeated_sql_is_prepared_once_it_reaches_the_threshold() {
+    let (tx, rx) = mpsc::channel();
+    let port = serve(move |peer| {
+        for _ in 0..4 {
+            tx.send(answer_extended(peer)).unwrap();
+        }
+        let _ = peer.read();
+    });
+    let mut conn = Connection::connect_config(&Config {
+        prepare_threshold: Some(2),
+        ..config(port)
+    })
+    .unwrap();
+    for _ in 0..4 {
+        conn.query_params("SELECT $1", &[&1_i64]).unwrap();
+    }
+    let runs: Vec<(Vec<u8>, Option<String>)> = rx.iter().take(4).collect();
+    assert_eq!(runs[0], (b"PBDEY".to_vec(), Some(String::new())), "unnamed");
+    assert_eq!(
+        runs[1],
+        (b"PBDEY".to_vec(), Some("nusadb_stmt_1".to_owned())),
+        "the second run parses the named statement"
+    );
+    assert_eq!(runs[2], (b"BDEY".to_vec(), None), "then it is only bound");
+    assert_eq!(runs[3], (b"BDEY".to_vec(), None));
+}
+
+#[test]
+fn a_statement_the_server_lost_is_prepared_again_once() {
+    let (tx, rx) = mpsc::channel();
+    let port = serve(move |peer| {
+        // Run 1 parses the named statement (threshold 1).
+        tx.send(answer_extended(peer)).unwrap();
+        // Run 2: the server no longer knows it.
+        let seen = peer.read_through(b'Y');
+        tx.send((seen.iter().map(|m| m.0).collect(), None)).unwrap();
+        peer.error(
+            "26000",
+            "prepared statement \"nusadb_stmt_1\" does not exist",
+        );
+        peer.ready(b'I');
+        // The retry parses it again.
+        tx.send(answer_extended(peer)).unwrap();
+        // Inside a failed transaction the error is returned, not retried.
+        peer.read_through(b'Q');
+        peer.complete("BEGIN");
+        peer.ready(b'T');
+        peer.read_through(b'Y');
+        peer.error(
+            "26000",
+            "prepared statement \"nusadb_stmt_1\" does not exist",
+        );
+        peer.ready(b'E');
+        let next = peer.read();
+        tx.send((vec![next.0], Some(query_text(&next.1)))).unwrap();
+        peer.complete("ROLLBACK");
+        peer.ready(b'I');
+        let _ = peer.read();
+    });
+    let mut conn = Connection::connect_config(&Config {
+        prepare_threshold: Some(1),
+        ..config(port)
+    })
+    .unwrap();
+    conn.query_params("SELECT $1", &[&1_i64]).unwrap();
+    let row = conn.query_params("SELECT $1", &[&1_i64]).unwrap();
+    assert_eq!(row.rows[0].get::<i64>(0).unwrap(), 1, "the retry's result");
+    assert_eq!(rx.recv().unwrap().1, Some("nusadb_stmt_1".to_owned()));
+    assert_eq!(rx.recv().unwrap().0, b"BDEY", "bound without a parse");
+    assert_eq!(
+        rx.recv().unwrap(),
+        (b"PBDEY".to_vec(), Some("nusadb_stmt_1".to_owned())),
+        "parsed again"
+    );
+    conn.begin().unwrap();
+    let err = conn.query_params("SELECT $1", &[&1_i64]).unwrap_err();
+    assert_eq!(err.code(), Some("26000"));
+    conn.rollback().unwrap();
+    assert_eq!(
+        rx.recv().unwrap(),
+        (vec![b'Q'], Some("ROLLBACK".to_owned())),
+        "no retry: the next thing sent is the rollback"
+    );
+}
+
+#[test]
+fn copy_from_a_server_without_the_format_byte() {
+    let port = serve(|peer| {
+        for payload in [&b"\x00\x02"[..], &[][..]] {
+            peer.read_through(b'Q');
+            // An older CopyInResponse: the column count only, or nothing.
+            peer.send(b'G', payload);
+            peer.read_through(b'c');
+            peer.complete("COPY 2");
+            peer.ready(b'I');
+        }
+        let _ = peer.read();
+    });
+    let mut conn = Connection::connect_config(&config(port)).unwrap();
+    let rows: Vec<[i64; 2]> = vec![[1, 2], [3, 4]];
+    assert_eq!(conn.copy_in_rows("COPY t FROM STDIN", &rows).unwrap(), 2);
+    assert_eq!(conn.copy_in_rows("COPY t FROM STDIN", &rows).unwrap(), 2);
+}
+
+/// A server that sends notices everywhere they may arrive.
+fn noisy_server() -> u16 {
+    serve(|peer| {
+        // In a simple query's reply.
+        peer.read_through(b'Q');
+        peer.notice("WARNING", "01000", "first");
+        peer.typed_column("n", 0x02);
+        peer.row(&[Some("1")]);
+        peer.notice("NOTICE", "00000", "second");
+        peer.complete("SELECT 1");
+        peer.ready(b'I');
+        // In an extended reply.
+        peer.read_through(b'Y');
+        peer.send(b'1', &[]);
+        peer.notice("NOTICE", "00000", "third");
+        peer.send(b'2', &[]);
+        peer.typed_column("n", 0x02);
+        peer.row(&[Some("2")]);
+        peer.complete("SELECT 1");
+        peer.ready(b'I');
+        // During a COPY.
+        peer.read_through(b'Q');
+        peer.send(b'H', &[0, 0, 0]);
+        peer.notice("NOTICE", "00000", "fourth");
+        peer.send(b'd', b"1\n");
+        peer.send(b'c', &[]);
+        peer.complete("COPY 1");
+        peer.ready(b'I');
+        // While idle, then a notification.
+        peer.notice("NOTICE", "00000", "fifth");
+        let mut note = 7_u32.to_be_bytes().to_vec();
+        note.extend_from_slice(&str_field("ch"));
+        note.extend_from_slice(&str_field("hi"));
+        peer.send(b'A', &note);
+        // And an ordinary reply after it all.
+        peer.read_through(b'Q');
+        peer.complete("SELECT 0");
+        peer.ready(b'I');
+        let _ = peer.read();
+    })
+}
+
+#[test]
+fn notices_are_collected_from_every_kind_of_reply() {
+    let port = noisy_server();
+    let mut conn = Connection::connect_config(&config(port)).unwrap();
+    assert_eq!(conn.notices()[0].message, "welcome");
+    assert_eq!(conn.query("SELECT 1").unwrap().rows.len(), 1);
+    let notices = conn.notices();
+    assert_eq!(
+        notices
+            .iter()
+            .map(|n| (n.severity.as_str(), n.code.as_str(), n.message.as_str()))
+            .collect::<Vec<_>>(),
+        [("WARNING", "01000", "first"), ("NOTICE", "00000", "second")]
+    );
+    assert!(conn.notices().is_empty(), "drained");
+
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let into = std::sync::Arc::clone(&seen);
+    conn.set_notice_handler(Some(Box::new(move |n| {
+        into.lock().unwrap().push(n.message.clone());
+    })));
+    assert_eq!(
+        conn.query_params("SELECT $1", &[&2_i64]).unwrap().rows[0]
+            .get::<i64>(0)
+            .unwrap(),
+        2
+    );
+    assert_eq!(*seen.lock().unwrap(), ["third"]);
+    conn.set_notice_handler(None);
+    assert_eq!(
+        conn.copy_out_rows("COPY t TO STDOUT").unwrap(),
+        vec![vec![Some("1".to_owned())]]
+    );
+    let note = conn
+        .poll_notification(Some(Duration::from_secs(5)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(note.payload, "hi");
+    let messages: Vec<String> = conn.notices().into_iter().map(|n| n.message).collect();
+    assert_eq!(messages, ["fourth", "fifth"]);
+    conn.query("SELECT 0").unwrap();
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_notices_are_collected_from_every_kind_of_reply() {
+    let port = noisy_server();
+    let mut conn = nusadb::AsyncConnection::connect_config(&config(port))
+        .await
+        .unwrap();
+    assert_eq!(conn.notices()[0].message, "welcome");
+    conn.query("SELECT 1").await.unwrap();
+    assert_eq!(conn.notices().len(), 2);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let into = std::sync::Arc::clone(&seen);
+    conn.set_notice_handler(Some(Box::new(move |n| {
+        into.lock().unwrap().push(n.message.clone());
+    })));
+    conn.query_params("SELECT $1", &[&2_i64]).await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["third"]);
+    conn.set_notice_handler(None);
+    assert_eq!(
+        conn.copy_out_rows("COPY t TO STDOUT").await.unwrap().len(),
+        1
+    );
+    let note = conn
+        .poll_notification(Some(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(note.payload, "hi");
+    let messages: Vec<String> = conn.notices().into_iter().map(|n| n.message).collect();
+    assert_eq!(messages, ["fourth", "fifth"]);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn a_shared_client_collects_notices() {
+    let port = serve(|peer| {
+        for i in 0..2 {
+            peer.read_through(b'Q');
+            peer.notice("WARNING", "01000", &format!("w{i}"));
+            peer.complete("SELECT 0");
+            peer.ready(b'I');
+        }
+        let _ = peer.read();
+    });
+    let client = nusadb::AsyncClient::connect_config(&config(port))
+        .await
+        .unwrap();
+    client.query("SELECT 0").await.unwrap();
+    let notices = client.notices();
+    assert_eq!(
+        notices
+            .iter()
+            .map(|n| n.message.as_str())
+            .collect::<Vec<_>>(),
+        ["welcome", "w0"]
+    );
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let into = std::sync::Arc::clone(&seen);
+    client.set_notice_handler(Some(Box::new(move |n| {
+        into.lock().unwrap().push(n.code.clone());
+    })));
+    client.query("SELECT 0").await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["01000"]);
+    assert!(client.notices().is_empty());
+}
+
+/// A server for the two-phase commit helpers: it answers each statement and reports the SQL it
+/// got.
+fn two_phase_server() -> (u16, mpsc::Receiver<String>) {
+    let (tx, rx) = mpsc::channel();
+    let port = serve(move |peer| {
+        let answer = |peer: &mut Peer, tag: &str, status: u8| {
+            let (_, payload) = peer.read();
+            tx.send(query_text(&payload)).unwrap();
+            peer.complete(tag);
+            peer.ready(status);
+        };
+        answer(peer, "BEGIN", b'T');
+        answer(peer, "PREPARE TRANSACTION", b'I');
+        answer(peer, "COMMIT PREPARED", b'I');
+        answer(peer, "ROLLBACK PREPARED", b'I');
+        // The list.
+        let (_, payload) = peer.read();
+        tx.send(query_text(&payload)).unwrap();
+        let mut description = 4_u16.to_be_bytes().to_vec();
+        for (name, tag) in [
+            ("gid", 0x05_u8),
+            ("prepared", 0x0B),
+            ("owner", 0x05),
+            ("database", 0x05),
+        ] {
+            description.extend_from_slice(&str_field(name));
+            description.push(tag);
+        }
+        peer.send(b'y', &description);
+        peer.row(&[
+            Some("it's"),
+            Some("2026-10-12 10:00:00+00"),
+            Some("nusadb-root"),
+            Some("nusadb"),
+        ]);
+        peer.complete("SELECT 1");
+        peer.ready(b'I');
+        // A transaction that had failed is rolled back at PREPARE TRANSACTION.
+        answer(peer, "BEGIN", b'T');
+        answer(peer, "ROLLBACK", b'I');
+        let _ = peer.read();
+    });
+    (port, rx)
+}
+
+const TWO_PHASE_SQL: [&str; 7] = [
+    "BEGIN",
+    "PREPARE TRANSACTION 'it''s'",
+    "COMMIT PREPARED 'it''s'",
+    "ROLLBACK PREPARED 'x'",
+    "SELECT gid, prepared, owner, database FROM nusadb_prepared_xacts ORDER BY gid",
+    "BEGIN",
+    "PREPARE TRANSACTION 'g'",
+];
+
+#[test]
+fn two_phase_commit_sends_quoted_ids() {
+    let (port, rx) = two_phase_server();
+    let mut conn = Connection::connect_config(&config(port)).unwrap();
+    let tx_guard = conn.start_transaction().unwrap();
+    tx_guard.prepare("it's").unwrap();
+    assert!(!conn.in_transaction());
+    conn.commit_prepared("it's").unwrap();
+    conn.rollback_prepared("x").unwrap();
+    let list = conn.prepared_transactions().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].gid, "it's");
+    assert_eq!(list[0].owner, "nusadb-root");
+    assert_eq!(list[0].database, "nusadb");
+    assert_eq!(list[0].prepared, "2026-10-12 10:00:00+00");
+    conn.begin().unwrap();
+    assert!(matches!(
+        conn.prepare_transaction("g"),
+        Err(nusadb::Error::TransactionRolledBack(_))
+    ));
+    assert!(conn.prepare_transaction("").is_err());
+    assert!(conn.commit_prepared("a\0b").is_err());
+    let sent: Vec<String> = rx.iter().take(7).collect();
+    assert_eq!(sent, TWO_PHASE_SQL);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_two_phase_commit_sends_quoted_ids() {
+    let (port, rx) = two_phase_server();
+    let mut conn = nusadb::AsyncConnection::connect_config(&config(port))
+        .await
+        .unwrap();
+    conn.begin().await.unwrap();
+    conn.prepare_transaction("it's").await.unwrap();
+    assert!(!conn.in_transaction());
+    conn.commit_prepared("it's").await.unwrap();
+    conn.rollback_prepared("x").await.unwrap();
+    let list = conn.prepared_transactions().await.unwrap();
+    assert_eq!(list[0].gid, "it's");
+    conn.begin().await.unwrap();
+    assert!(matches!(
+        conn.prepare_transaction("g").await,
+        Err(nusadb::Error::TransactionRolledBack(_))
+    ));
+    assert!(conn.rollback_prepared("").await.is_err());
+    let sent: Vec<String> = rx.iter().take(7).collect();
+    assert_eq!(sent, TWO_PHASE_SQL);
+}
+
+#[test]
+fn the_statement_cache_closes_the_least_recently_used() {
+    let (tx, rx) = mpsc::channel();
+    let port = serve(move |peer| loop {
+        let seen = peer.read_through(b'Y');
+        for (kind, payload) in &seen {
+            match kind {
+                b'P' => peer.send(b'1', &[]),
+                b'C' => {
+                    // [target:u8][name:Str]
+                    tx.send(parse_name(&payload[1..])).unwrap();
+                    peer.send(b'3', &[]);
+                }
+                _ => {}
+            }
+        }
+        peer.ready(b'I');
+    });
+    let mut conn = Connection::connect_config(&config(port)).unwrap();
+    for i in 0..nusadb::STATEMENT_CACHE_SIZE {
+        conn.prepare_cached(&format!("SELECT {i}")).unwrap();
+    }
+    // Using the oldest makes it the most recent; the next one past the limit closes the second.
+    conn.prepare_cached("SELECT 0").unwrap();
+    conn.prepare_cached("SELECT new").unwrap();
+    assert_eq!(rx.recv().unwrap(), "nusadb_stmt_2");
+}

@@ -32,6 +32,21 @@ pub enum Error {
     /// `COMMIT` rolled the transaction back instead, because a statement in it had failed: none of
     /// its work was kept.
     TransactionRolledBack(String),
+    /// The call cannot do what was asked of it: SQL text holding a NUL character, a template whose
+    /// markers do not match its arguments, a `COPY` statement in a format the helper does not
+    /// write, and the like. Nothing was sent, or the exchange was ended cleanly; the connection
+    /// is still usable.
+    Usage(String),
+    /// A statement in a pipeline failed. The server skipped the statements after it in the same
+    /// pipeline; the ones before it ran, and their results are in `completed`.
+    Pipeline {
+        /// The failed statement's position in the pipeline, from 0.
+        index: usize,
+        /// Why it failed.
+        source: Box<Error>,
+        /// The results of the statements before it, in order.
+        completed: Vec<crate::QueryResult>,
+    },
 }
 
 impl fmt::Display for Error {
@@ -45,6 +60,10 @@ impl fmt::Display for Error {
             Self::Conversion(m) => write!(f, "conversion error: {m}"),
             Self::Pool(m) => write!(f, "pool error: {m}"),
             Self::TransactionRolledBack(m) => write!(f, "transaction rolled back: {m}"),
+            Self::Usage(m) => write!(f, "usage error: {m}"),
+            Self::Pipeline { index, source, .. } => {
+                write!(f, "statement {index} of the pipeline failed: {source}")
+            }
         }
     }
 }
@@ -57,6 +76,7 @@ impl Error {
     pub fn code(&self) -> Option<&str> {
         match self {
             Self::Server { code, .. } => Some(code),
+            Self::Pipeline { source, .. } => source.code(),
             _ => None,
         }
     }
@@ -85,7 +105,10 @@ impl Error {
     /// to the server reports [`is_broken`](crate::Connection::is_broken), and a pool drops it.
     #[must_use]
     pub fn is_connection_error(&self) -> bool {
-        matches!(self, Self::Io(_) | Self::Protocol(_))
+        match self {
+            Self::Pipeline { source, .. } => source.is_connection_error(),
+            other => matches!(other, Self::Io(_) | Self::Protocol(_)),
+        }
     }
 }
 
@@ -93,6 +116,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(e) => Some(e),
+            Self::Pipeline { source, .. } => Some(source.as_ref()),
             _ => None,
         }
     }

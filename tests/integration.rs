@@ -447,13 +447,16 @@ fn end_to_end() {
             ..
         })
     ));
+    // Protocol 1.2 reports the element type with the array.
     assert!(matches!(
         row.value(5),
         Some(Value::Typed {
-            tag: TypeTag::Array,
+            tag: TypeTag::ArrayOf(0x02),
             ..
         })
     ));
+    assert_eq!(typed.column_types[5].element(), Some(TypeTag::Int));
+    assert!(typed.column_types[5].is_array());
 
     conn.close();
 
@@ -1611,7 +1614,12 @@ fn orm_against_the_server() {
         return;
     };
     let server = Server::start(&bin);
-    let mut conn = Connection::connect_config(&server.config()).unwrap();
+    // Creating a schema needs CREATEDB or a superuser; the trust server's superuser has both.
+    let config = Config {
+        user: "nusadb-root".to_owned(),
+        ..server.config()
+    };
+    let mut conn = Connection::connect_config(&config).unwrap();
     conn.execute("CREATE SCHEMA app").unwrap();
     conn.execute(
         "CREATE TABLE app.users (id INT NOT NULL DEFAULT 100, name TEXT, city TEXT, PRIMARY KEY (id))",

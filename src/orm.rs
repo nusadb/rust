@@ -71,12 +71,6 @@ impl<T: Into<Value>> From<Option<T>> for Value {
 }
 
 /// A value of a type whose text rendering cannot fail, as the [`Value`] it binds as.
-#[cfg(any(
-    feature = "chrono",
-    feature = "uuid",
-    feature = "decimal",
-    feature = "json"
-))]
 fn typed_value<T: ToSql>(v: &T) -> Value {
     let Some(text) = v.to_sql_text() else {
         return Value::Null;
@@ -102,6 +96,33 @@ value_from_typed!("uuid"; uuid::Uuid);
 value_from_typed!("decimal"; rust_decimal::Decimal);
 value_from_typed!("json"; serde_json::Value);
 
+macro_rules! value_from_text_typed {
+    ($($t:ty),*) => {$(
+        impl From<$t> for Value {
+            fn from(v: $t) -> Self { typed_value(&v) }
+        }
+    )*};
+}
+value_from_text_typed!(
+    std::net::IpAddr,
+    std::net::Ipv4Addr,
+    std::net::Ipv6Addr,
+    crate::IpNet,
+    crate::Cidr,
+    crate::MacAddr,
+    crate::BitString,
+    crate::Geometry,
+    crate::TsVector,
+    crate::TsQuery,
+    crate::Xml
+);
+
+impl<T: crate::RangeBound + Sync> From<crate::Range<T>> for Value {
+    fn from(v: crate::Range<T>) -> Self {
+        typed_value(&v)
+    }
+}
+
 /// Map a result [`Row`] into a Rust value. Implement this for your structs (or use
 /// [`QueryResult`]/[`Row`] directly).
 pub trait FromRow: Sized {
@@ -109,66 +130,20 @@ pub trait FromRow: Sized {
     fn from_row(row: &Row) -> Result<Self>;
 }
 
-/// Quote an SQL identifier (double-quote, doubling any embedded quote).
+/// Quote an SQL identifier (double-quote, doubling any embedded quote). The checked form, which
+/// also refuses an empty name and a NUL character, is [`crate::sql::quote_ident`].
 #[must_use]
 pub fn quote_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
+    crate::sql::quote_ident_unchecked(name)
 }
 
 /// Quote a possibly qualified name (`schema.table`, `table.column`): each `.`-separated part is
 /// quoted on its own. A part written in double quotes is kept as written, so `"odd.name"` stays one
 /// identifier. A quoted part that is never closed makes the whole name one identifier, so the
-/// output is always balanced, whatever the input.
+/// output is always balanced, whatever the input. The strict form is [`crate::sql::Sql::name`].
 #[must_use]
 pub fn quote_name(name: &str) -> String {
-    split_name(name).unwrap_or_else(|| quote_ident(name))
-}
-
-/// [`quote_name`]'s split, or `None` when a quoted part is not closed.
-fn split_name(name: &str) -> Option<String> {
-    let mut out = String::with_capacity(name.len() + 4);
-    let mut chars = name.chars().peekable();
-    loop {
-        if chars.peek() == Some(&'"') {
-            // A quoted part: copy it through its closing quote (`""` is an escaped quote).
-            out.push(chars.next().unwrap_or('"'));
-            let mut closed = false;
-            while let Some(c) = chars.next() {
-                out.push(c);
-                if c == '"' {
-                    if chars.peek() == Some(&'"') {
-                        out.push(chars.next().unwrap_or('"'));
-                    } else {
-                        closed = true;
-                        break;
-                    }
-                }
-            }
-            if !closed {
-                return None;
-            }
-        } else {
-            let mut part = String::new();
-            while let Some(&c) = chars.peek() {
-                if c == '.' {
-                    break;
-                }
-                part.push(c);
-                chars.next();
-            }
-            out.push_str(&quote_ident(&part));
-        }
-        match chars.next() {
-            Some('.') => out.push('.'),
-            Some(c) => {
-                // Text after a quoted part: keep it in the same identifier rather than drop it.
-                let rest: String = std::iter::once(c).chain(chars).collect();
-                out.push_str(&quote_ident(&rest));
-                return Some(out);
-            }
-            None => return Some(out),
-        }
-    }
+    crate::sql::quote_name_lenient(name)
 }
 
 /// The last part of a possibly qualified name, quoted (`users.id` becomes `"id"`).
@@ -242,7 +217,19 @@ fn param_refs(params: &[Value]) -> Vec<&dyn ToSql> {
     params.iter().map(|v| v as &dyn ToSql).collect()
 }
 
+/// The builders quote every name they are given; a NUL in one cannot be sent, so it is refused
+/// before the statement goes out.
+fn check_sql(sql: &str) -> Result<()> {
+    if sql.contains('\0') {
+        return Err(Error::Usage(
+            "a name holds a NUL character, which SQL text cannot carry".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn run(conn: &mut Connection, sql: &str, params: &[Value]) -> Result<QueryResult> {
+    check_sql(sql)?;
     if params.is_empty() {
         conn.query(sql)
     } else {
@@ -256,6 +243,7 @@ async fn run_async(
     sql: &str,
     params: &[Value],
 ) -> Result<QueryResult> {
+    check_sql(sql)?;
     if params.is_empty() {
         conn.query(sql).await
     } else {

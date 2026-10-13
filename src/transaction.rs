@@ -105,6 +105,13 @@ impl Transaction<'_> {
     }
 }
 
+impl Transaction<'_> {
+    /// Mark the transaction ended, so dropping the guard does not roll it back.
+    pub(crate) fn finish(&mut self) {
+        self.finished = true;
+    }
+}
+
 impl Deref for Transaction<'_> {
     type Target = Connection;
     fn deref(&self) -> &Connection {

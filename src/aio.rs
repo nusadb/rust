@@ -14,19 +14,27 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
 
 use crate::connection::{
-    bind_frame, close_statement, copy_count, decode_error, decode_notification, describe_portal,
-    execute_portal, param_tags, parse_frame, quote_identifier, quote_literal, session_sql,
-    set_keepalive, CancelHandle, Config, Notification, Prepared, QueryResult, ResultAccumulator,
-    Row, StreamState, StreamStep, STATEMENT_CACHE_SIZE,
+    bind_frame, check_copy_format, close_statement, copy_count, decode_error, decode_notification,
+    describe_portal, execute_portal, fill_rows, param_tags, parse_frame, quote_identifier,
+    quote_literal, session_sql, set_keepalive, wrong_direction, CancelHandle, Config, Notification,
+    Prepared, QueryResult, ResultAccumulator, Row, StreamState, StreamStep, COPY_BINARY, COPY_TEXT,
+    STATEMENT_CACHE_SIZE,
 };
+use crate::copy;
 use crate::error::{Error, Result};
+use crate::notice::{decode_notice, Notice, NoticeHandler, NoticeSink};
+use crate::pipeline::{self, Pipeline};
 use crate::pool::PoolOptions;
 use crate::protocol::{
-    auth, backend, frontend, Frame, Reader, TransactionStatus, TypeTag, Writer, HEADER_LEN,
+    self, auth, backend, frontend, Frame, Reader, TransactionStatus, TypeTag, Writer, HEADER_LEN,
     MAX_FRAME_LEN, PROTOCOL_MAGIC, PROTOCOL_MAJOR, PROTOCOL_MINOR, SCRAM_MECHANISM,
 };
 use crate::scram::Scram;
-use crate::value::ToSql;
+use crate::value::{ToSql, Value};
+
+/// How many distinct SQL texts a connection counts toward the prepare threshold before it starts
+/// counting afresh.
+const USE_COUNT_LIMIT: usize = 4096;
 
 /// The async byte transport: a Tokio TCP socket or (feature `async-tls`) a tokio-rustls TLS stream.
 pub(crate) enum AsyncTransport {
@@ -132,10 +140,21 @@ pub struct AsyncConnection {
     /// part way leaves it set.
     copying: bool,
     notifications: VecDeque<Notification>,
+    /// Notices received, or the handler they go to.
+    notices: NoticeSink,
     /// The transaction status the last `ReadyForQuery` reported.
     txn_status: TransactionStatus,
     /// Set when reading or writing the socket failed: the connection's state is unknown.
     broken: bool,
+    /// Ask for binary results on extended-protocol statements.
+    binary: bool,
+    /// Prepare a parameterized SQL text after this many runs.
+    prepare_threshold: Option<u32>,
+    /// How many times each parameterized SQL text has run, toward the threshold.
+    use_counts: std::collections::HashMap<String, u32>,
+    /// Cursors dropped without `close`: each `CLOSE` and whether the cursor was held, sent before
+    /// the next statement.
+    pub(crate) pending_closes: Vec<(String, bool)>,
 }
 
 impl AsyncConnection {
@@ -187,8 +206,13 @@ impl AsyncConnection {
             unsettled: false,
             copying: false,
             notifications: VecDeque::new(),
+            notices: NoticeSink::default(),
             txn_status: TransactionStatus::Idle,
             broken: false,
+            binary: config.binary_results,
+            prepare_threshold: config.prepare_threshold,
+            use_counts: std::collections::HashMap::new(),
+            pending_closes: Vec::new(),
         };
         conn.handshake(config).await?;
         conn.apply_session().await?;
@@ -213,10 +237,29 @@ impl AsyncConnection {
             self.unsettled = false;
             self.sync_and_drain().await?;
         }
+        self.close_dropped_cursors().await?;
         if frames.is_empty() {
             return Ok(());
         }
         self.write(frames).await
+    }
+
+    /// Close the cursors dropped since the last statement, as the sync cursor's drop does at
+    /// once. Errors are ignored, as they are there: the cursor may already be gone.
+    async fn close_dropped_cursors(&mut self) -> Result<()> {
+        while let Some((sql, hold)) = self.pending_closes.pop() {
+            let needed = match self.txn_status {
+                TransactionStatus::Failed => false,
+                TransactionStatus::Idle => hold,
+                TransactionStatus::InTransaction => true,
+            };
+            if needed {
+                self.write(&Writer::new().str(&sql).frame(frontend::QUERY))
+                    .await?;
+                while self.recv().await?.kind != backend::READY {}
+            }
+        }
+        Ok(())
     }
 
     async fn write(&mut self, frames: &[u8]) -> Result<()> {
@@ -252,6 +295,10 @@ impl AsyncConnection {
             }
             if frame.kind == backend::NOTIFICATION_RESPONSE {
                 self.notifications.push_back(decode_notification(&frame)?);
+                continue;
+            }
+            if frame.kind == backend::NOTICE {
+                self.notices.deliver(decode_notice(&frame.payload)?);
                 continue;
             }
             return Ok(frame);
@@ -347,8 +394,8 @@ impl AsyncConnection {
         Ok(())
     }
 
-    async fn collect(&mut self) -> Result<QueryResult> {
-        let mut acc = ResultAccumulator::new();
+    async fn collect(&mut self, binary: bool) -> Result<QueryResult> {
+        let mut acc = ResultAccumulator::new(binary);
         loop {
             let frame = self.recv().await?;
             // Anything but the server's own error leaves the rest of the response unread.
@@ -372,7 +419,7 @@ impl AsyncConnection {
     async fn query_untraced(&mut self, sql: &str) -> Result<QueryResult> {
         let frame = Writer::new().str(sql).frame(frontend::QUERY);
         self.send(&frame).await?;
-        self.collect().await
+        self.collect(false).await
     }
 
     /// Run a query with positional `$1..$n` parameters (extended protocol, one-shot unnamed statement).
@@ -388,17 +435,220 @@ impl AsyncConnection {
         sql: &str,
         params: &[&dyn ToSql],
     ) -> Result<QueryResult> {
+        self.run_params(sql, params, self.binary).await
+    }
+
+    /// [`Self::query_params`] with the result in the binary format (§11.2), whatever the
+    /// connection's [`Config::binary_results`]. The values are the same as in text.
+    ///
+    /// # Errors
+    /// As [`Self::query_params`].
+    pub async fn query_binary(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<QueryResult> {
+        let started = crate::trace::start();
+        let result = self.run_params(sql, params, true).await;
+        crate::trace::finished("query_binary", sql, started, &result);
+        result
+    }
+
+    /// Run a parameterized statement, prepared once it has run often enough.
+    async fn run_params(
+        &mut self,
+        sql: &str,
+        params: &[&dyn ToSql],
+        binary: bool,
+    ) -> Result<QueryResult> {
+        let Some(stmt) = self.auto_statement(sql).await else {
+            return self.run_unnamed(sql, params, binary).await;
+        };
+        match self.run_prepared(&stmt, params, binary).await {
+            // The server no longer has the statement: prepare it again and run it once more,
+            // unless that error failed a transaction.
+            Err(e)
+                if e.code() == Some(crate::sqlstate::INVALID_SQL_STATEMENT_NAME)
+                    && self.txn_status != TransactionStatus::Failed =>
+            {
+                self.parsed.remove(stmt.name());
+                self.run_prepared(&stmt, params, binary).await
+            }
+            other => other,
+        }
+    }
+
+    /// Run a statement as the unnamed statement, parsed and run in one exchange.
+    pub(crate) async fn run_unnamed(
+        &mut self,
+        sql: &str,
+        params: &[&dyn ToSql],
+        binary: bool,
+    ) -> Result<QueryResult> {
         let encoded: Vec<Option<Vec<u8>>> = params
             .iter()
             .map(|p| p.try_to_sql_text())
             .collect::<Result<_>>()?;
         let mut batch = parse_frame("", sql, &param_tags(params));
-        batch.extend_from_slice(&bind_frame("", "", &encoded));
+        batch.extend_from_slice(&bind_frame("", "", &encoded, binary));
         batch.extend_from_slice(&describe_portal(""));
         batch.extend_from_slice(&execute_portal("", 0));
         batch.extend_from_slice(&Writer::new().frame(frontend::SYNC));
         self.send(&batch).await?;
-        self.collect().await
+        self.collect(binary).await
+    }
+
+    /// The cached statement to run `sql` as, once it has run [`Config::prepare_threshold`] times.
+    /// A new one is registered without a round trip: its first run parses it.
+    async fn auto_statement(&mut self, sql: &str) -> Option<Prepared> {
+        let threshold = self.prepare_threshold?;
+        if let Some(stmt) = self.cached(sql) {
+            return Some(stmt);
+        }
+        if self.txn_status == TransactionStatus::Failed {
+            return None;
+        }
+        if !self.use_counts.contains_key(sql) && self.use_counts.len() >= USE_COUNT_LIMIT {
+            self.use_counts.clear();
+        }
+        let count = self.use_counts.entry(sql.to_owned()).or_insert(0);
+        *count += 1;
+        if *count < threshold {
+            return None;
+        }
+        self.use_counts.remove(sql);
+        self.stmt_counter += 1;
+        let stmt = Prepared::new(format!("nusadb_stmt_{}", self.stmt_counter), sql.to_owned());
+        self.cache_statement(stmt.clone()).await;
+        Some(stmt)
+    }
+
+    /// The statement cached for `sql`, marked as the most recently used.
+    fn cached(&mut self, sql: &str) -> Option<Prepared> {
+        let stmt = self.stmt_cache.get(sql)?.clone();
+        if self.stmt_cache_order.back().map(String::as_str) != Some(sql) {
+            self.stmt_cache_order.retain(|s| s != sql);
+            self.stmt_cache_order.push_back(sql.to_owned());
+        }
+        Some(stmt)
+    }
+
+    /// Keep `stmt` in the statement cache, closing the least recently used one past
+    /// [`STATEMENT_CACHE_SIZE`].
+    async fn cache_statement(&mut self, stmt: Prepared) {
+        self.stmt_cache.insert(stmt.sql().to_owned(), stmt.clone());
+        self.stmt_cache_order.push_back(stmt.sql().to_owned());
+        while self.stmt_cache_order.len() > STATEMENT_CACHE_SIZE {
+            if let Some(oldest) = self.stmt_cache_order.pop_front() {
+                if let Some(evicted) = self.stmt_cache.remove(&oldest) {
+                    if self.parsed.contains_key(evicted.name()) {
+                        // The new statement is ready either way; a failed close only leaves the
+                        // old one allocated on the server (and marks the connection broken on I/O).
+                        let _ = self.close_prepared(&evicted).await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ask for binary results (§11.2) on this connection's extended-protocol statements from now
+    /// on, or text again (see [`Config::binary_results`]).
+    pub fn set_binary_results(&mut self, binary: bool) {
+        self.binary = binary;
+    }
+
+    /// Prepare repeated parameterized SQL after `threshold` runs from now on, or never with
+    /// `None` (see [`Config::prepare_threshold`]).
+    pub fn set_prepare_threshold(&mut self, threshold: Option<u32>) {
+        self.prepare_threshold = threshold;
+        if threshold.is_none() {
+            self.use_counts.clear();
+        }
+    }
+
+    /// [`Connection::execute_many`](crate::Connection::execute_many) on an async connection:
+    /// `sql` once per row of parameters, pipelined, returning the affected-row total.
+    ///
+    /// # Errors
+    /// As [`Connection::execute_many`](crate::Connection::execute_many).
+    pub async fn execute_many<I, R, P>(&mut self, sql: &str, rows: I) -> Result<u64>
+    where
+        I: IntoIterator<Item = R>,
+        R: AsRef<[P]>,
+        P: ToSql,
+    {
+        let started = crate::trace::start();
+        let result = self.execute_many_untraced(sql, rows).await;
+        crate::trace::finished("execute_many", sql, started, &result);
+        result
+    }
+
+    async fn execute_many_untraced<I, R, P>(&mut self, sql: &str, rows: I) -> Result<u64>
+    where
+        I: IntoIterator<Item = R>,
+        R: AsRef<[P]>,
+        P: ToSql,
+    {
+        let mut rows = rows.into_iter();
+        let mut total = 0;
+        loop {
+            // Rendered before any await, so the rows need not be `Send`.
+            let Some(chunk) = pipeline::next_batch_chunk(&mut rows) else {
+                return Ok(total);
+            };
+            let pipeline::BatchChunk {
+                rows: encoded,
+                failure,
+            } = chunk;
+            let frames = pipeline::batch_frames(sql, &encoded);
+            let mut reader = pipeline::BatchReader::default();
+            self.send(&frames).await?;
+            loop {
+                let frame = self.recv().await?;
+                match reader.push(&frame) {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(e) => {
+                        self.broken = true;
+                        return Err(e);
+                    }
+                }
+            }
+            total += reader.affected;
+            if let Some(error) = reader.failure.or(failure) {
+                return Err(error);
+            }
+        }
+    }
+
+    /// [`Connection::run_pipeline`](crate::Connection::run_pipeline) on an async connection.
+    ///
+    /// # Errors
+    /// As [`Connection::run_pipeline`](crate::Connection::run_pipeline).
+    pub async fn run_pipeline(&mut self, pipeline: &Pipeline) -> Result<Vec<QueryResult>> {
+        let started = crate::trace::start();
+        let result = self.run_pipeline_untraced(pipeline).await;
+        crate::trace::finished("run_pipeline", "", started, &result);
+        result
+    }
+
+    async fn run_pipeline_untraced(&mut self, pipeline: &Pipeline) -> Result<Vec<QueryResult>> {
+        let mut completed = Vec::with_capacity(pipeline.len());
+        for chunk in pipeline.chunks() {
+            let binary = self.binary;
+            self.send(&pipeline::pipeline_frames(chunk, binary)).await?;
+            let mut reader = pipeline::PipelineReader::new(binary);
+            loop {
+                let frame = self.recv().await?;
+                match reader.push(&frame) {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(e) => {
+                        self.broken = true;
+                        return Err(e);
+                    }
+                }
+            }
+            let (results, failure) = reader.finish();
+            pipeline::settle_chunk(&mut completed, results, failure)?;
+        }
+        Ok(completed)
     }
 
     /// Prepare a statement for repeated execution. Reuse it with [`Self::query_prepared`].
@@ -415,7 +665,7 @@ impl AsyncConnection {
         let mut batch = parse_frame(&name, sql, &[]);
         batch.extend_from_slice(&Writer::new().frame(frontend::SYNC));
         self.send(&batch).await?;
-        self.collect().await?;
+        self.collect(false).await?;
         self.parsed
             .insert(name.clone(), (sql.to_owned(), Vec::new()));
         Ok(Prepared::new(name, sql.to_owned()))
@@ -438,6 +688,15 @@ impl AsyncConnection {
         stmt: &Prepared,
         params: &[&dyn ToSql],
     ) -> Result<QueryResult> {
+        self.run_prepared(stmt, params, self.binary).await
+    }
+
+    async fn run_prepared(
+        &mut self,
+        stmt: &Prepared,
+        params: &[&dyn ToSql],
+        binary: bool,
+    ) -> Result<QueryResult> {
         let encoded: Vec<Option<Vec<u8>>> = params
             .iter()
             .map(|p| p.try_to_sql_text())
@@ -451,13 +710,13 @@ impl AsyncConnection {
             batch = parse_frame(stmt.name(), &parsed.0, &parsed.1);
             self.parsed.insert(stmt.name().to_owned(), parsed);
         }
-        batch.extend_from_slice(&bind_frame("", stmt.name(), &encoded));
+        batch.extend_from_slice(&bind_frame("", stmt.name(), &encoded, binary));
         batch.extend_from_slice(&describe_portal(""));
         batch.extend_from_slice(&execute_portal("", 0));
         batch.extend_from_slice(&Writer::new().frame(frontend::SYNC));
         self.send(&batch).await?;
         // A failed exchange may have failed at the Parse: forget it, so the next use parses again.
-        self.collect()
+        self.collect(binary)
             .await
             .inspect_err(|_| _ = self.parsed.remove(stmt.name()))
     }
@@ -480,30 +739,21 @@ impl AsyncConnection {
         let mut batch = close_statement(stmt.name());
         batch.extend_from_slice(&Writer::new().frame(frontend::SYNC));
         self.send(&batch).await?;
-        self.collect().await.map(|_| ())
+        self.collect(false).await.map(|_| ())
     }
 
     /// [`Self::prepare`], reusing the statement this connection already prepared for the same SQL.
-    /// Up to [`STATEMENT_CACHE_SIZE`] statements are kept; past that the oldest is closed.
+    /// Up to [`STATEMENT_CACHE_SIZE`] statements are kept; past that the least recently used is
+    /// closed.
     ///
     /// # Errors
     /// A server or I/O error.
     pub async fn prepare_cached(&mut self, sql: &str) -> Result<Prepared> {
-        if let Some(stmt) = self.stmt_cache.get(sql) {
-            return Ok(stmt.clone());
+        if let Some(stmt) = self.cached(sql) {
+            return Ok(stmt);
         }
         let stmt = self.prepare(sql).await?;
-        self.stmt_cache.insert(sql.to_owned(), stmt.clone());
-        self.stmt_cache_order.push_back(sql.to_owned());
-        while self.stmt_cache_order.len() > STATEMENT_CACHE_SIZE {
-            if let Some(oldest) = self.stmt_cache_order.pop_front() {
-                if let Some(evicted) = self.stmt_cache.remove(&oldest) {
-                    // The new statement is ready either way; a failed close only leaves the old
-                    // one allocated on the server (and marks the connection broken on I/O).
-                    let _ = self.close_prepared(&evicted).await;
-                }
-            }
-        }
+        self.cache_statement(stmt.clone()).await;
         Ok(stmt)
     }
 
@@ -535,14 +785,15 @@ impl AsyncConnection {
             .map(|p| p.try_to_sql_text())
             .collect::<Result<_>>()?;
         let batch_rows = batch_rows.max(1);
+        let binary = self.binary;
         let mut batch = parse_frame("", sql, &param_tags(params));
-        batch.extend_from_slice(&bind_frame("", "", &encoded));
+        batch.extend_from_slice(&bind_frame("", "", &encoded, binary));
         batch.extend_from_slice(&describe_portal(""));
         batch.extend_from_slice(&execute_portal("", batch_rows));
         self.send(&batch).await?;
         let mut stream = AsyncRowStream {
             conn: self,
-            state: StreamState::new(),
+            state: StreamState::new(binary),
             batch: batch_rows,
         };
         stream.fetch(false).await?;
@@ -656,37 +907,58 @@ impl AsyncConnection {
         &mut self,
         timeout: Option<Duration>,
     ) -> Result<Option<Notification>> {
-        if let Some(note) = self.notifications.pop_front() {
-            return Ok(Some(note));
-        }
-        // Wait for the first byte without consuming any, so a timeout never cuts a frame in half.
-        if let Some(dur) = timeout {
-            use tokio::io::AsyncBufReadExt as _;
-            match tokio::time::timeout(dur, self.stream.fill_buf()).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    self.broken = true;
-                    return Err(e.into());
-                }
-                Err(_) => return Ok(None),
+        let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
+        loop {
+            if let Some(note) = self.notifications.pop_front() {
+                return Ok(Some(note));
             }
-        }
-        self.begin_io()?;
-        let frame = read_frame(&mut self.stream).await?;
-        self.broken = false;
-        if frame.kind == backend::NOTIFICATION_RESPONSE {
-            Ok(Some(decode_notification(&frame)?))
-        } else {
-            Err(Error::Protocol(format!(
-                "unexpected message {:?} while polling for notifications",
-                frame.kind as char
-            )))
+            // Wait for the first byte without consuming any, so a timeout never cuts a frame in
+            // half.
+            if let Some(deadline) = deadline {
+                use tokio::io::AsyncBufReadExt as _;
+                match tokio::time::timeout_at(deadline, self.stream.fill_buf()).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        self.broken = true;
+                        return Err(e.into());
+                    }
+                    Err(_) => return Ok(None),
+                }
+            }
+            self.begin_io()?;
+            let frame = read_frame(&mut self.stream).await?;
+            self.broken = false;
+            match frame.kind {
+                backend::NOTIFICATION_RESPONSE => {
+                    self.notifications.push_back(decode_notification(&frame)?);
+                }
+                // A notice the server sent while the connection was idle.
+                backend::NOTICE => self.notices.deliver(decode_notice(&frame.payload)?),
+                other => {
+                    return Err(Error::Protocol(format!(
+                        "unexpected message {:?} while polling for notifications",
+                        other as char
+                    )))
+                }
+            }
         }
     }
 
+    /// Drain the notices received so far (see
+    /// [`Connection::notices`](crate::Connection::notices)).
+    pub fn notices(&mut self) -> Vec<Notice> {
+        self.notices.drain()
+    }
+
+    /// Hand every notice to `handler` as it arrives instead of keeping it (see
+    /// [`Connection::set_notice_handler`](crate::Connection::set_notice_handler)).
+    pub fn set_notice_handler(&mut self, handler: Option<NoticeHandler>) {
+        self.notices.set_handler(handler);
+    }
+
     /// Bulk-load a table via `COPY <table> FROM STDIN` (§12.1), the async mirror of
-    /// [`Connection::copy_in`](crate::Connection::copy_in). Streams `source`'s text-format bytes
-    /// (tab-delimited, `\N` for NULL) as `CopyData` frames and returns the number of rows loaded.
+    /// [`Connection::copy_in`](crate::Connection::copy_in). Streams `source`'s bytes (in the
+    /// statement's format) as `CopyData` frames and returns the number of rows loaded.
     ///
     /// On a read error from `source` the driver sends `CopyFail`, drains to `ReadyForQuery`, and
     /// returns the I/O error, leaving the connection usable. A refused COPY surfaces as
@@ -708,10 +980,8 @@ impl AsyncConnection {
         sql: &str,
         source: &mut R,
     ) -> Result<u64> {
-        self.write(&Writer::new().str(sql).frame(frontend::QUERY))
-            .await?;
-        self.await_copy_start(backend::COPY_IN).await?;
-        let mut buf = vec![0u8; 64 * 1024];
+        self.start_copy_in(sql, None).await?;
+        let mut buf = vec![0u8; copy::CHUNK_BYTES];
         loop {
             match source.read(&mut buf).await {
                 Ok(0) => break,
@@ -720,14 +990,8 @@ impl AsyncConnection {
                         .await?;
                 }
                 Err(e) => {
-                    let _ = self
-                        .write(
-                            &Writer::new()
-                                .str("nusadb: client read error during COPY")
-                                .frame(frontend::COPY_FAIL),
-                        )
+                    self.fail_copy("nusadb: client read error during COPY")
                         .await;
-                    self.drain_to_ready().await;
                     return Err(Error::Io(e));
                 }
             }
@@ -737,9 +1001,122 @@ impl AsyncConnection {
         self.finish_copy().await
     }
 
+    /// [`Connection::copy_in_rows`](crate::Connection::copy_in_rows) on an async connection:
+    /// rows in the text format, each value written as it binds.
+    ///
+    /// # Errors
+    /// As [`Connection::copy_in_rows`](crate::Connection::copy_in_rows).
+    pub async fn copy_in_rows<I, R, P>(&mut self, sql: &str, rows: I) -> Result<u64>
+    where
+        I: IntoIterator<Item = R>,
+        R: AsRef<[P]>,
+        P: ToSql,
+    {
+        let mut rows = rows.into_iter();
+        self.copy_in_fill(sql, COPY_TEXT, |buf| {
+            fill_rows(buf, &mut rows, |row, out| copy::text_row(row, out))
+        })
+        .await
+    }
+
+    /// [`Connection::copy_in_binary`](crate::Connection::copy_in_binary) on an async connection:
+    /// rows in the binary stream format, each value in its column type's binary layout.
+    ///
+    /// # Errors
+    /// As [`Connection::copy_in_binary`](crate::Connection::copy_in_binary).
+    pub async fn copy_in_binary<I, R, P>(
+        &mut self,
+        sql: &str,
+        types: &[TypeTag],
+        rows: I,
+    ) -> Result<u64>
+    where
+        I: IntoIterator<Item = R>,
+        R: AsRef<[P]>,
+        P: ToSql,
+    {
+        let mut rows = rows.into_iter();
+        let mut header = Some(copy::binary_header());
+        let mut trailer = Some(copy::binary_trailer());
+        self.copy_in_fill(sql, COPY_BINARY, |buf| {
+            if let Some(header) = header.take() {
+                buf.extend_from_slice(&header);
+            }
+            let more = fill_rows(buf, &mut rows, |row, out| copy::binary_row(row, types, out))?;
+            if !more {
+                if let Some(trailer) = trailer.take() {
+                    buf.extend_from_slice(&trailer);
+                }
+            }
+            Ok(more)
+        })
+        .await
+    }
+
+    /// A row load: `fill` renders the next chunk (synchronously, so the rows need not be `Send`).
+    async fn copy_in_fill(
+        &mut self,
+        sql: &str,
+        format: u8,
+        mut fill: impl FnMut(&mut Vec<u8>) -> Result<bool>,
+    ) -> Result<u64> {
+        self.send(&[]).await?;
+        self.copying = true;
+        let loaded = async {
+            self.start_copy_in(sql, Some(format)).await?;
+            let mut buf = Vec::with_capacity(copy::CHUNK_BYTES);
+            loop {
+                buf.clear();
+                match fill(&mut buf) {
+                    Ok(more) => {
+                        if !buf.is_empty() {
+                            self.write(&Writer::new().raw(&buf).frame(frontend::COPY_DATA))
+                                .await?;
+                        }
+                        if !more {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        self.fail_copy("nusadb: client read error during COPY")
+                            .await;
+                        return Err(e);
+                    }
+                }
+            }
+            self.write(&Writer::new().frame(frontend::COPY_DONE))
+                .await?;
+            self.finish_copy().await
+        }
+        .await;
+        self.end_copy();
+        loaded
+    }
+
+    /// Send a COPY ... FROM STDIN and wait for the server to start it, checking its format.
+    async fn start_copy_in(&mut self, sql: &str, format: Option<u8>) -> Result<()> {
+        self.write(&Writer::new().str(sql).frame(frontend::QUERY))
+            .await?;
+        let announced = self.await_copy_start(backend::COPY_IN).await?;
+        if let Err(e) = check_copy_format(format, announced) {
+            self.fail_copy("nusadb: COPY format does not match the call")
+                .await;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// End a COPY load the server is waiting on (`CopyFail`) and read through its reply.
+    async fn fail_copy(&mut self, message: &str) {
+        let _ = self
+            .write(&Writer::new().str(message).frame(frontend::COPY_FAIL))
+            .await;
+        self.drain_to_ready().await;
+    }
+
     /// Bulk-export a table via `COPY <table> TO STDOUT` (§12.2), the async mirror of
     /// [`Connection::copy_out`](crate::Connection::copy_out). Writes every `CopyData` chunk into
-    /// `sink` (raw text-format bytes) and returns the number of rows exported.
+    /// `sink` (raw bytes in the statement's format) and returns the number of rows exported.
     pub async fn copy_out<W: tokio::io::AsyncWrite + Unpin>(
         &mut self,
         sql: &str,
@@ -757,9 +1134,7 @@ impl AsyncConnection {
         sql: &str,
         sink: &mut W,
     ) -> Result<u64> {
-        self.write(&Writer::new().str(sql).frame(frontend::QUERY))
-            .await?;
-        self.await_copy_start(backend::COPY_OUT).await?;
+        self.start_copy_out(sql, None).await?;
         loop {
             let frame = self.recv().await?;
             match frame.kind {
@@ -781,14 +1156,106 @@ impl AsyncConnection {
         self.finish_copy().await
     }
 
-    /// Read frames until the expected `CopyInResponse`/`CopyOutResponse` arrives, surfacing a refused
-    /// COPY (`Error` then `ReadyForQuery`) with the connection left ready.
-    async fn await_copy_start(&mut self, expected: u8) -> Result<()> {
+    /// [`Connection::copy_out_rows`](crate::Connection::copy_out_rows) on an async connection.
+    ///
+    /// # Errors
+    /// As [`Connection::copy_out_rows`](crate::Connection::copy_out_rows).
+    pub async fn copy_out_rows(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        let mut rows = copy::TextRows::default();
+        self.copy_out_into(sql, COPY_TEXT, |chunk| rows.push(chunk))
+            .await?;
+        rows.finish()
+    }
+
+    /// [`Connection::copy_out_binary`](crate::Connection::copy_out_binary) on an async
+    /// connection.
+    ///
+    /// # Errors
+    /// As [`Connection::copy_out_binary`](crate::Connection::copy_out_binary).
+    pub async fn copy_out_binary(
+        &mut self,
+        sql: &str,
+        types: &[TypeTag],
+    ) -> Result<Vec<Vec<Value>>> {
+        let mut rows = copy::BinaryRows::new(types);
+        self.copy_out_into(sql, COPY_BINARY, |chunk| rows.push(chunk))
+            .await?;
+        rows.finish()
+    }
+
+    /// A row export: every chunk goes to `sink`; an error from it is held until the server has
+    /// finished, so the connection stays in step.
+    async fn copy_out_into(
+        &mut self,
+        sql: &str,
+        format: u8,
+        mut sink: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<u64> {
+        self.send(&[]).await?;
+        self.copying = true;
+        let exported = async {
+            self.start_copy_out(sql, Some(format)).await?;
+            let mut held: Option<Error> = None;
+            loop {
+                let frame = self.recv().await?;
+                match frame.kind {
+                    backend::COPY_DATA => {
+                        if held.is_none() {
+                            held = sink(&frame.payload).err();
+                        }
+                    }
+                    backend::COPY_DONE => break,
+                    backend::ERROR => {
+                        let err = decode_error(&frame.payload);
+                        self.drain_to_ready().await;
+                        return Err(err);
+                    }
+                    other => {
+                        return Err(Error::Protocol(format!(
+                            "unexpected message {:?} during COPY TO STDOUT",
+                            other as char
+                        )))
+                    }
+                }
+            }
+            let count = self.finish_copy().await?;
+            held.map_or(Ok(count), Err)
+        }
+        .await;
+        self.end_copy();
+        exported
+    }
+
+    /// Send a COPY ... TO STDOUT and wait for the server to start it, checking its format.
+    async fn start_copy_out(&mut self, sql: &str, format: Option<u8>) -> Result<()> {
+        self.write(&Writer::new().str(sql).frame(frontend::QUERY))
+            .await?;
+        let announced = self.await_copy_start(backend::COPY_OUT).await?;
+        if let Err(e) = check_copy_format(format, announced) {
+            self.drain_to_ready().await;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Read frames until the expected `CopyInResponse`/`CopyOutResponse` arrives and return the
+    /// format it announces, surfacing a refused COPY (`Error` then `ReadyForQuery`) with the
+    /// connection left ready. A COPY in the other direction is ended and refused.
+    async fn await_copy_start(&mut self, expected: u8) -> Result<Option<u8>> {
         let mut err: Option<Error> = None;
         loop {
             let frame = self.recv().await?;
             match frame.kind {
-                k if k == expected => return Ok(()),
+                k if k == expected => return Ok(protocol::copy_format(&frame.payload)),
+                backend::COPY_IN => {
+                    self.fail_copy("nusadb: COPY direction does not match the call")
+                        .await;
+                    return Err(wrong_direction(expected));
+                }
+                backend::COPY_OUT => {
+                    self.drain_to_ready().await;
+                    return Err(wrong_direction(expected));
+                }
                 backend::ERROR => err = Some(decode_error(&frame.payload)),
                 backend::READY => {
                     return Err(err.unwrap_or_else(|| {
@@ -854,9 +1321,15 @@ impl AsyncConnection {
         BufReader<AsyncTransport>,
         CancelHandle,
         VecDeque<Notification>,
+        NoticeSink,
     ) {
         let cancel = self.cancel_handle();
-        (self.stream, cancel, self.notifications)
+        (self.stream, cancel, self.notifications, self.notices)
+    }
+
+    /// Whether extended-protocol results come in the binary format.
+    pub(crate) fn binary_results(&self) -> bool {
+        self.binary
     }
 
     /// Where this connection's transaction stands, as of the last statement it ran.
@@ -1155,7 +1628,10 @@ async fn clean_async(conn: &mut AsyncConnection, reset: bool) -> bool {
     {
         return false;
     }
+    // Notifications and notices for the last user, and the handler it set, are not the next
+    // user's.
     let _ = conn.notifications();
+    conn.notices.reset();
     true
 }
 

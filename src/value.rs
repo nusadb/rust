@@ -11,6 +11,10 @@ use crate::error::{Error, Result};
 use crate::protocol::TypeTag;
 
 /// A decoded column value.
+///
+/// The types without a variant of their own (dates and times, `UUID`, `JSON`, arrays, ranges,
+/// network addresses, bit strings, and the rest) are [`Value::Typed`]: the canonical text, tagged
+/// with the column's type. Read them into a Rust type with [`FromSql`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum Value {
@@ -29,7 +33,9 @@ pub enum Value {
     /// `BYTES`: raw field bytes as received.
     Bytes(Vec<u8>),
     /// `DATE`, `TIME`, `TIMETZ`, `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL`, `UUID`, `JSON`, `ARRAY`,
-    /// `VECTOR`, kept as canonical text, tagged so callers know the column's declared type.
+    /// `VECTOR`, `MACADDR`, `MACADDR8`, `INET`, `CIDR`, `BIT`, `VARBIT`, `RANGE`, `GEOMETRY`,
+    /// `TSVECTOR`, `TSQUERY` and `XML`, kept as canonical text, tagged so callers know the
+    /// column's declared type.
     Typed {
         /// The column's declared type.
         tag: TypeTag,
@@ -92,6 +98,47 @@ impl Value {
             Some(b)
         } else {
             None
+        }
+    }
+
+    /// The elements of an array value (`{1,2,NULL}`), each decoded at the array's element type
+    /// when the server reported it ([`TypeTag::ArrayOf`]) and as text otherwise. A `NULL` element
+    /// is [`Value::Null`].
+    ///
+    /// # Errors
+    /// [`Error::Conversion`] when the value is not a one-dimensional array.
+    pub fn array_elements(&self) -> Result<Vec<Self>> {
+        let text = self
+            .as_str()
+            .ok_or_else(|| Error::Conversion(format!("cannot read {self:?} as an array")))?;
+        let element = match self {
+            Self::Typed { tag, .. } => tag.element(),
+            _ => None,
+        };
+        crate::types::split_array(text)?
+            .into_iter()
+            .map(|item| match item {
+                None => Ok(Self::Null),
+                Some(s) => Self::decode_element(s, element),
+            })
+            .collect()
+    }
+
+    /// One array element's text as a value of the element type (`TEXT` when it is unknown).
+    pub(crate) fn decode_element(text: String, element: Option<TypeTag>) -> Result<Self> {
+        match element {
+            Some(tag) => Self::decode(Some(text.into_bytes()), tag),
+            None => Ok(Self::Text(text)),
+        }
+    }
+
+    /// Decode one `DataRow` field in the text format (§11.1) or, when `binary`, the binary format
+    /// (§11.2). Both give the same value.
+    pub(crate) fn decode_field(field: Option<Vec<u8>>, tag: TypeTag, binary: bool) -> Result<Self> {
+        match field {
+            None => Ok(Self::Null),
+            Some(bytes) if binary => crate::binary::decode(&bytes, tag),
+            Some(bytes) => Self::decode(Some(bytes), tag),
         }
     }
 
@@ -324,7 +371,7 @@ fn array_element_text(rendered: Option<Vec<u8>>) -> String {
 }
 
 /// Build a SQL array literal `{elem,elem,...}` from each element's already-encoded text.
-fn array_literal<I: IntoIterator<Item = Option<Vec<u8>>>>(items: I) -> Vec<u8> {
+pub(crate) fn array_literal<I: IntoIterator<Item = Option<Vec<u8>>>>(items: I) -> Vec<u8> {
     let mut out = String::from("{");
     for (i, item) in items.into_iter().enumerate() {
         if i > 0 {

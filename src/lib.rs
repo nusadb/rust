@@ -1,13 +1,14 @@
 //! # nusadb: native Rust driver and ORM for NusaDB
 //!
-//! `nusadb` speaks the [Nusa Wire Protocol](https://github.com/nusadb/nusadb/blob/master/docs/wire-protocol.md) (`PROTOCOL_VERSION 1.1`)
+//! `nusadb` speaks the [Nusa Wire Protocol](https://github.com/nusadb/nusadb/blob/master/docs/wire-protocol.md) (`PROTOCOL_VERSION 1.3`, and older servers)
 //! directly over TCP, with no engine linkage and no C bindings (an async runtime only with the
 //! `async` feature). It is built for three
 //! things: **fast** (buffered framing, native value decoding, pooled connections), **stable**
 //! (no panics in the library path, bounds-checked decoding, constant-time SCRAM verification), and
 //! **complete**: because a driver is a SQL-text transport, it supports *every* query the server
 //! accepts: any DDL/DML/SELECT, joins, CTEs, window functions, subqueries, set-ops, transactions,
-//! stored procedures, and all 16 value types are decoded to native Rust.
+//! stored procedures, and all 27 value types are decoded to native Rust, from text or binary
+//! results.
 //!
 //! ## Quick start
 //!
@@ -49,17 +50,29 @@
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
+mod binary;
+mod composite;
 mod connection;
+mod copy;
+mod cursor;
 mod error;
+mod net;
+mod notice;
+mod pipeline;
 mod pool;
 mod protocol;
+mod range;
 mod scram;
+mod text_types;
 mod tls;
 mod trace;
 mod transaction;
 mod transport;
+mod twophase;
 mod types;
 mod value;
+
+pub mod sql;
 
 /// SQLSTATE codes the server reports.
 pub mod sqlstate;
@@ -77,17 +90,27 @@ mod client;
 pub use aio::{AsyncConnection, AsyncPool, AsyncPooled, AsyncRowStream};
 #[cfg(feature = "async")]
 pub use client::AsyncClient;
+#[cfg(feature = "async")]
+pub use cursor::AsyncCursor;
 
+pub use composite::{split_record, CompositeField, CompositeType, FromRecord, Record};
 pub use connection::{
     CancelHandle, Config, Connection, Notification, Prepared, QueryResult, Row, RowStream,
-    STATEMENT_CACHE_SIZE,
+    DEFAULT_PREPARE_THRESHOLD, STATEMENT_CACHE_SIZE,
 };
+pub use cursor::{Cursor, CursorOptions, ScrollMode};
 pub use error::{Error, Result};
+pub use net::{Cidr, IpNet, MacAddr};
+pub use notice::{Notice, NoticeHandler};
 pub use orm::{Delete, FromRow, Insert, Select, Update};
+pub use pipeline::Pipeline;
 pub use pool::{Pool, PoolOptions, PooledConnection};
 pub use protocol::{TransactionStatus, TypeTag};
+pub use range::{Range, RangeBound};
+pub use text_types::{BitString, Geometry, TsQuery, TsVector, Xml};
 pub use tls::TlsConfig;
 pub use transaction::{IsolationLevel, Transaction, TransactionBuilder};
+pub use twophase::{PreparedTransaction, MAX_GID_LEN};
 pub use value::{FromSql, ToSql, Value};
 
 #[cfg(feature = "json")]

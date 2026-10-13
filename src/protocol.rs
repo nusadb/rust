@@ -12,9 +12,12 @@ use crate::error::{Error, Result};
 pub const PROTOCOL_MAGIC: u32 = 0x4E55_5341;
 /// Wire-protocol major version. A mismatch is rejected by the server.
 pub const PROTOCOL_MAJOR: u16 = 1;
-/// Wire-protocol minor version. Requesting `1` opts into the typed `RowDescriptionTyped` (§9.2); a
-/// 1.0 server ignores it and answers with the untyped form, which the driver still handles.
-pub const PROTOCOL_MINOR: u16 = 1;
+/// Wire-protocol minor version. Minor 1 brings the typed `RowDescriptionTyped` (§9.2), minor 2 an
+/// `ARRAY` tag that carries the element type (`0x80 | element`), and minor 3 `NoticeResponse`
+/// messages. The server answers at the lower of its minor and this one, and the driver reads every
+/// form: the untyped `RowDescription` of a 1.0 server, the plain `ARRAY` tag of a 1.1 server, and
+/// no notices from a server older than 1.3.
+pub const PROTOCOL_MINOR: u16 = 3;
 /// The frame header is `type:u8` + `len:u32`.
 pub const HEADER_LEN: usize = 5;
 /// Frames larger than this are rejected before allocation (§17), bounding memory against a crafted length.
@@ -71,6 +74,9 @@ pub mod backend {
     /// [payload:str]`. Pushed by the server while the connection is idle, so it can arrive between
     /// query responses; the driver buffers it for `notifications()`/`poll_notification`.
     pub const NOTIFICATION_RESPONSE: u8 = b'A';
+    /// `NoticeResponse` (`N`, protocol 1.3): `[severity:Str][code:Str][message:Str]`, a message that
+    /// does not fail the statement. It can arrive inside any reply, during COPY, or while idle.
+    pub const NOTICE: u8 = b'N';
 }
 
 /// Frontend (client→server) message type bytes (§16.1).
@@ -162,6 +168,32 @@ pub enum TypeTag {
     Array,
     /// `0x10` `VECTOR`.
     Vector,
+    /// `0x11` `MACADDR` (6 bytes).
+    Macaddr,
+    /// `0x12` `INET`: a host address, with an optional network prefix.
+    Inet,
+    /// `0x13` `CIDR`: a network address and prefix.
+    Cidr,
+    /// `0x14` `BIT` (fixed width).
+    Bit,
+    /// `0x15` `VARBIT` (`BIT VARYING`).
+    Varbit,
+    /// `0x16` `RANGE`, any subtype (`INT4RANGE`, `DATERANGE`, ...); the text shows which.
+    Range,
+    /// `0x17` `MACADDR8` (8 bytes).
+    Macaddr8,
+    /// `0x18` `GEOMETRY`, any shape (`POINT`, `POLYGON`, ...).
+    Geometry,
+    /// `0x19` `TSVECTOR`.
+    Tsvector,
+    /// `0x1A` `TSQUERY`.
+    Tsquery,
+    /// `0x1B` `XML`.
+    Xml,
+    /// An `ARRAY` whose element type the server reported (protocol 1.2): `0x80 | element`. The
+    /// byte is the element's own tag; read it with [`TypeTag::element`]. A 1.1 server reports
+    /// [`TypeTag::Array`] instead, so check [`TypeTag::is_array`] to cover both.
+    ArrayOf(u8),
 }
 
 /// Where a connection's transaction stands, as the server reports after every statement
@@ -211,12 +243,34 @@ impl TypeTag {
             Self::Json => 0x0E,
             Self::Array => 0x0F,
             Self::Vector => 0x10,
+            Self::Macaddr => 0x11,
+            Self::Inet => 0x12,
+            Self::Cidr => 0x13,
+            Self::Bit => 0x14,
+            Self::Varbit => 0x15,
+            Self::Range => 0x16,
+            Self::Macaddr8 => 0x17,
+            Self::Geometry => 0x18,
+            Self::Tsvector => 0x19,
+            Self::Tsquery => 0x1A,
+            Self::Xml => 0x1B,
+            Self::ArrayOf(element) => 0x80 | (element & 0x7F),
         }
     }
 
-    /// Map a wire tag byte to a [`TypeTag`]; unknown bytes become [`TypeTag::Unknown`].
+    /// Map a wire tag byte to a [`TypeTag`]; unknown bytes become [`TypeTag::Unknown`]. A byte with
+    /// the high bit set is an array of the element in its low bits ([`TypeTag::ArrayOf`]); one whose
+    /// element is not a scalar the driver knows is a plain [`TypeTag::Array`].
     #[must_use]
     pub const fn from_byte(tag: u8) -> Self {
+        if tag & 0x80 != 0 {
+            let element = tag & 0x7F;
+            return if Self::is_array_element(element) {
+                Self::ArrayOf(element)
+            } else {
+                Self::Array
+            };
+        }
         match tag {
             0x01 => Self::Bool,
             0x02 => Self::Int,
@@ -234,11 +288,43 @@ impl TypeTag {
             0x0E => Self::Json,
             0x0F => Self::Array,
             0x10 => Self::Vector,
+            0x11 => Self::Macaddr,
+            0x12 => Self::Inet,
+            0x13 => Self::Cidr,
+            0x14 => Self::Bit,
+            0x15 => Self::Varbit,
+            0x16 => Self::Range,
+            0x17 => Self::Macaddr8,
+            0x18 => Self::Geometry,
+            0x19 => Self::Tsvector,
+            0x1A => Self::Tsquery,
+            0x1B => Self::Xml,
             _ => Self::Unknown,
         }
     }
 
-    /// The canonical uppercase name (`"INT"`, `"TEXT"`, …), as a JDBC-style `getColumnTypeName`.
+    /// Whether `element` is a scalar tag that can head an array (anything from `BOOL` to `XML`
+    /// except `ARRAY` itself).
+    const fn is_array_element(element: u8) -> bool {
+        element >= 0x01 && element <= 0x1B && element != 0x0F
+    }
+
+    /// The element type of an array column, when the server reported it ([`TypeTag::ArrayOf`]).
+    #[must_use]
+    pub const fn element(self) -> Option<Self> {
+        match self {
+            Self::ArrayOf(element) => Some(Self::from_byte(element & 0x7F)),
+            _ => None,
+        }
+    }
+
+    /// Whether this is an array, with or without its element type.
+    #[must_use]
+    pub const fn is_array(self) -> bool {
+        matches!(self, Self::Array | Self::ArrayOf(_))
+    }
+
+    /// The canonical uppercase name (`"INT"`, `"TEXT"`, …).
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -259,7 +345,40 @@ impl TypeTag {
             Self::Json => "JSON",
             Self::Array => "ARRAY",
             Self::Vector => "VECTOR",
+            Self::Macaddr => "MACADDR",
+            Self::Inet => "INET",
+            Self::Cidr => "CIDR",
+            Self::Bit => "BIT",
+            Self::Varbit => "VARBIT",
+            Self::Range => "RANGE",
+            Self::Macaddr8 => "MACADDR8",
+            Self::Geometry => "GEOMETRY",
+            Self::Tsvector => "TSVECTOR",
+            Self::Tsquery => "TSQUERY",
+            Self::Xml => "XML",
+            Self::ArrayOf(element) => match element & 0x7F {
+                0x01 => "BOOL[]",
+                0x02 => "INT[]",
+                0x03 => "FLOAT[]",
+                0x04 => "NUMERIC[]",
+                0x05 => "TEXT[]",
+                0x07 => "DATE[]",
+                0x08 => "TIME[]",
+                0x0A => "TIMESTAMP[]",
+                0x0B => "TIMESTAMPTZ[]",
+                0x0D => "UUID[]",
+                _ => "ARRAY",
+            },
         }
+    }
+}
+
+/// The overall format a `CopyInResponse` / `CopyOutResponse` announces (§12): `Some(0)` text,
+/// `Some(1)` binary, `None` from a server that sends only the column count.
+pub(crate) fn copy_format(payload: &[u8]) -> Option<u8> {
+    match payload {
+        [format, _, _] => Some(*format),
+        _ => None,
     }
 }
 
@@ -335,6 +454,13 @@ impl Writer {
             }
         }
         self
+    }
+
+    /// The payload written so far, without a header.
+    #[cfg(test)]
+    #[must_use]
+    pub fn payload(&self) -> Vec<u8> {
+        self.buf.clone()
     }
 
     /// Finish: prepend the `type` byte + total-length header and return the full frame bytes.

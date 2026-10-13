@@ -16,6 +16,7 @@ use crate::connection::{
     CancelHandle, Config, Notification, QueryResult, ResultAccumulator,
 };
 use crate::error::{Error, Result};
+use crate::notice::{decode_notice, Notice, NoticeHandler, NoticeSink};
 use crate::protocol::{backend, frontend, Writer};
 use crate::value::ToSql;
 
@@ -25,14 +26,25 @@ type Reply = oneshot::Sender<Result<QueryResult>>;
 /// where its result goes.
 struct Request {
     frames: Vec<u8>,
+    /// The reply's rows come in the binary format.
+    binary: bool,
+    reply: Reply,
+}
+
+/// Where a reply goes, and how its rows are encoded.
+struct Pending {
+    binary: bool,
     reply: Reply,
 }
 
 struct Shared {
     requests: mpsc::UnboundedSender<Request>,
     notifications: Arc<Mutex<VecDeque<Notification>>>,
+    notices: Arc<Mutex<NoticeSink>>,
     broken: Arc<AtomicBool>,
     cancel: CancelHandle,
+    /// Ask for binary results, as the connection it was made from did.
+    binary: bool,
 }
 
 /// One connection shared by many tasks. Clone it freely: every clone uses the same connection,
@@ -97,8 +109,10 @@ impl AsyncClient {
             ));
         }
         conn.settle().await?;
-        let (stream, cancel, notifications) = conn.into_parts();
+        let binary = conn.binary_results();
+        let (stream, cancel, notifications, notices) = conn.into_parts();
         let notifications = Arc::new(Mutex::new(notifications));
+        let notices = Arc::new(Mutex::new(notices));
         let broken = Arc::new(AtomicBool::new(false));
         let (requests, request_rx) = mpsc::unbounded_channel();
         let (pending, pending_rx) = mpsc::unbounded_channel();
@@ -113,26 +127,33 @@ impl AsyncClient {
             read_half,
             pending_rx,
             Arc::clone(&notifications),
+            Arc::clone(&notices),
             Arc::clone(&broken),
         ));
         Ok(Self {
             shared: Arc::new(Shared {
                 requests,
                 notifications,
+                notices,
                 broken,
                 cancel,
+                binary,
             }),
         })
     }
 
-    async fn request(&self, frames: Vec<u8>) -> Result<QueryResult> {
+    async fn request(&self, frames: Vec<u8>, binary: bool) -> Result<QueryResult> {
         if self.is_broken() {
             return Err(broken());
         }
         let (reply, result) = oneshot::channel();
         self.shared
             .requests
-            .send(Request { frames, reply })
+            .send(Request {
+                frames,
+                binary,
+                reply,
+            })
             .map_err(|_| broken())?;
         result.await.unwrap_or_else(|_| Err(broken()))
     }
@@ -144,7 +165,7 @@ impl AsyncClient {
     pub async fn query(&self, sql: &str) -> Result<QueryResult> {
         let started = crate::trace::start();
         let result = self
-            .request(Writer::new().str(sql).frame(frontend::QUERY))
+            .request(Writer::new().str(sql).frame(frontend::QUERY), false)
             .await;
         crate::trace::finished("query", sql, started, &result);
         result
@@ -157,8 +178,9 @@ impl AsyncClient {
     /// connection is broken.
     pub async fn query_params(&self, sql: &str, params: &[&dyn ToSql]) -> Result<QueryResult> {
         let started = crate::trace::start();
-        let result = match encode(sql, params) {
-            Ok(frames) => self.request(frames).await,
+        let binary = self.shared.binary;
+        let result = match encode(sql, params, binary) {
+            Ok(frames) => self.request(frames, binary).await,
             Err(e) => Err(e),
         };
         crate::trace::finished("query_params", sql, started, &result);
@@ -185,6 +207,26 @@ impl AsyncClient {
             .unwrap_or_default()
     }
 
+    /// Drain the notices read so far (protocol 1.3), from any task's statements. Like
+    /// notifications, they are collected while replies are read.
+    #[must_use]
+    pub fn notices(&self) -> Vec<Notice> {
+        self.shared
+            .notices
+            .lock()
+            .map(|mut n| n.drain())
+            .unwrap_or_default()
+    }
+
+    /// Hand every notice to `handler` as it arrives instead of keeping it for
+    /// [`Self::notices`]. It runs on the client's reader task, so keep it short and never block
+    /// in it.
+    pub fn set_notice_handler(&self, handler: Option<NoticeHandler>) {
+        if let Ok(mut notices) = self.shared.notices.lock() {
+            notices.set_handler(handler);
+        }
+    }
+
     /// A handle that cancels whatever statement the connection is running.
     #[must_use]
     pub fn cancel_handle(&self) -> CancelHandle {
@@ -203,13 +245,13 @@ fn broken() -> Error {
 }
 
 /// The extended-query frames of one parameterized statement, ending in `Sync`.
-fn encode(sql: &str, params: &[&dyn ToSql]) -> Result<Vec<u8>> {
+fn encode(sql: &str, params: &[&dyn ToSql], binary: bool) -> Result<Vec<u8>> {
     let encoded: Vec<Option<Vec<u8>>> = params
         .iter()
         .map(|p| p.try_to_sql_text())
         .collect::<Result<_>>()?;
     let mut frames = parse_frame("", sql, &param_tags(params));
-    frames.extend_from_slice(&bind_frame("", "", &encoded));
+    frames.extend_from_slice(&bind_frame("", "", &encoded, binary));
     frames.extend_from_slice(&describe_portal(""));
     frames.extend_from_slice(&execute_portal("", 0));
     frames.extend_from_slice(&Writer::new().frame(frontend::SYNC));
@@ -222,7 +264,7 @@ fn encode(sql: &str, params: &[&dyn ToSql]) -> Result<Vec<u8>> {
 async fn write_loop(
     mut socket: tokio::io::WriteHalf<BufReader<AsyncTransport>>,
     mut requests: mpsc::UnboundedReceiver<Request>,
-    pending: mpsc::UnboundedSender<Reply>,
+    pending: mpsc::UnboundedSender<Pending>,
     broken: Arc<AtomicBool>,
 ) {
     while let Some(request) = requests.recv().await {
@@ -237,8 +279,12 @@ async fn write_loop(
             let _ = request.reply.send(Err(self::broken()));
             continue;
         }
-        if let Err(mpsc::error::SendError(reply)) = pending.send(request.reply) {
-            let _ = reply.send(Err(self::broken()));
+        let next = Pending {
+            binary: request.binary,
+            reply: request.reply,
+        };
+        if let Err(mpsc::error::SendError(next)) = pending.send(next) {
+            let _ = next.reply.send(Err(self::broken()));
             break;
         }
     }
@@ -254,12 +300,13 @@ async fn write_loop(
 /// Read replies in request order, handing each to its caller.
 async fn read_loop(
     mut socket: tokio::io::ReadHalf<BufReader<AsyncTransport>>,
-    mut pending: mpsc::UnboundedReceiver<Reply>,
+    mut pending: mpsc::UnboundedReceiver<Pending>,
     notifications: Arc<Mutex<VecDeque<Notification>>>,
+    notices: Arc<Mutex<NoticeSink>>,
     broken: Arc<AtomicBool>,
 ) {
-    while let Some(reply) = pending.recv().await {
-        match read_reply(&mut socket, &notifications).await {
+    while let Some(Pending { binary, reply }) = pending.recv().await {
+        match read_reply(&mut socket, &notifications, &notices, binary).await {
             Ok(result) => {
                 // The caller may have stopped waiting; its reply is dropped.
                 let _ = reply.send(result);
@@ -268,8 +315,8 @@ async fn read_loop(
                 broken.store(true, Ordering::Release);
                 let _ = reply.send(Err(error));
                 pending.close();
-                while let Some(reply) = pending.recv().await {
-                    let _ = reply.send(Err(self::broken()));
+                while let Some(next) = pending.recv().await {
+                    let _ = next.reply.send(Err(self::broken()));
                 }
                 return;
             }
@@ -283,14 +330,23 @@ async fn read_loop(
 async fn read_reply(
     socket: &mut tokio::io::ReadHalf<BufReader<AsyncTransport>>,
     notifications: &Mutex<VecDeque<Notification>>,
+    notices: &Mutex<NoticeSink>,
+    binary: bool,
 ) -> Result<Result<QueryResult>> {
-    let mut acc = ResultAccumulator::new();
+    let mut acc = ResultAccumulator::new(binary);
     loop {
         let frame = read_frame(socket).await?;
         if frame.kind == backend::NOTIFICATION_RESPONSE {
             let note = decode_notification(&frame)?;
             if let Ok(mut queue) = notifications.lock() {
                 queue.push_back(note);
+            }
+            continue;
+        }
+        if frame.kind == backend::NOTICE {
+            let notice = decode_notice(&frame.payload)?;
+            if let Ok(mut sink) = notices.lock() {
+                sink.deliver(notice);
             }
             continue;
         }

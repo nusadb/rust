@@ -1,5 +1,66 @@
 # Changelog
 
+## 0.1.2
+
+### Changes that can break a build or change behaviour
+
+Read these before upgrading from 0.1.1.
+
+- `Config` has two new public fields, `binary_results` (default `false`) and `prepare_threshold`
+  (default `Some(5)`). Code that builds a `Config` field by field must add `..Default::default()`
+  (or start from `Config::from_url`).
+- The driver asks for protocol minor 3. An array column now reports its element type as
+  `TypeTag::ArrayOf(element)`, in `QueryResult::column_types` and in `Value::Typed`, where 0.1.1
+  reported `TypeTag::Array`. Code that matches on `TypeTag::Array` should use
+  `TypeTag::is_array()`, which covers both. A 1.1 server still reports `TypeTag::Array`.
+- `TypeTag` (non-exhaustive) has new variants for the types the server added (`Macaddr`, `Inet`,
+  `Cidr`, `Bit`, `Varbit`, `Range`, `Macaddr8`, `Geometry`, `Tsvector`, `Tsquery`, `Xml`) and
+  `ArrayOf`. 0.1.1 read a column of these types as `TypeTag::Unknown` and its values as
+  `Value::Text`; they are now `Value::Typed` with their own tag. `row.get::<String>()` reads both.
+- `Error` (non-exhaustive) has two new variants, `Usage` and `Pipeline`.
+- `query_params` prepares SQL it has run five times and runs it as a prepared statement from then
+  on. Results are the same; set `prepare_threshold: None` for the 0.1.1 behaviour.
+- The statement cache closes the least recently used statement when full; 0.1.1 closed the oldest.
+- `poll_notification(Some(Duration::ZERO))` returns at once when nothing is buffered; 0.1.1 could
+  block.
+- A pooled connection returned to its pool drops its notices and its notice handler.
+
+### Added
+
+- Types: `std::net::IpAddr` (and `Ipv4Addr`, `Ipv6Addr`) for `INET`, `IpNet` (an address with its
+  prefix) and `Cidr` (a validated network), `MacAddr` for `MACADDR` and `MACADDR8`, `BitString` for
+  `BIT` and `VARBIT`, `Range<T>` for every range type (`i32`, `i64`, and with features `Decimal`,
+  `NaiveDate`, `NaiveDateTime`, `DateTime<Utc>`), and `Geometry`, `TsVector`, `TsQuery`, `Xml` as
+  tagged text. Each binds with its own type tag.
+- Arrays decode at their element type: `Vec<T>` for the `chrono` types, `Uuid` and `Decimal`, and
+  `Vec<Value>` / `Value::array_elements`. The same `Vec`s bind as array parameters.
+- `execute_many`, pipelined in chunks of 256, re-parsing only when the parameter types change.
+- `Pipeline` and `run_pipeline`: statements sent together with one result each, and
+  `Error::Pipeline` naming the statement that failed.
+- Server-side cursors: `declare_cursor` / `declare_cursor_with` with `CursorOptions` (scroll, hold,
+  rows per round trip), `fetch`, `fetch_one`, `fetch_all`, iteration, `scroll` and `close`
+  (`AsyncCursor` on the async connection).
+- `copy_in_rows` / `copy_out_rows` (text format) and `copy_in_binary` / `copy_out_binary` (the binary
+  stream, with each column's type and strict checking). The format byte of `CopyInResponse` /
+  `CopyOutResponse` is read, and a server without it still works.
+- Binary results: `Config::binary_results`, `set_binary_results` and `query_binary`. Every type
+  decodes to the same value as in text.
+- `nusadb::sql`: quoted identifiers and literals, and `Sql` with `format` and `join`. The ORM quotes
+  through it and refuses a name with a NUL character.
+- Automatic preparing (`Config::prepare_threshold`, `set_prepare_threshold`), with one retry when
+  the server no longer has a statement.
+- Composite types: `composite_type`, `CompositeType`, `Record`, `FromRecord` and `split_record`.
+- Notices (protocol 1.3): `Notice`, `notices()` and `set_notice_handler` on `Connection`,
+  `AsyncConnection` and `AsyncClient`.
+- Two-phase commit: `Transaction::prepare`, `prepare_transaction`, `commit_prepared`,
+  `rollback_prepared` and `prepared_transactions`.
+- URL keys `binary_results` and `prepare_threshold`.
+
+### Fixed
+
+- A `COPY` statement that copies the other way from the call (`copy_in` with `TO STDOUT`) is now
+  ended cleanly with `Error::Usage`; 0.1.1 broke the connection.
+
 ## 0.1.1
 
 ### Changes that can break a build or change behaviour

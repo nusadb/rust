@@ -119,12 +119,20 @@ pub(crate) fn split_array(text: &str) -> Result<Vec<Option<String>>> {
     }
 }
 
-/// Read every element of an array column as `T`.
+/// Read every element of an array column as `T`. When the server reported the element type
+/// (protocol 1.2), each element is decoded at that type first, as a column of it would be.
 fn array_elements<T: FromSql>(value: &Value) -> Result<Vec<Option<T>>> {
     let text = text_of(value).ok_or_else(|| mismatch(value, "an array"))?;
+    let element = match value {
+        Value::Typed { tag, .. } => tag.element(),
+        _ => None,
+    };
     split_array(text)?
         .into_iter()
-        .map(|item| item.map(|s| T::from_sql(&Value::Text(s))).transpose())
+        .map(|item| {
+            item.map(|s| T::from_sql(&Value::decode_element(s, element)?))
+                .transpose()
+        })
         .collect()
 }
 
@@ -149,7 +157,62 @@ macro_rules! from_sql_array {
         }
     )*};
 }
-from_sql_array!(i64, i32, i16, f64, f32, bool, String);
+from_sql_array!(i64, i32, i16, i8, f64, f32, bool, String);
+
+/// An array's elements as values; a `NULL` element is [`Value::Null`].
+impl FromSql for Vec<Value> {
+    fn from_sql(value: &Value) -> Result<Self> {
+        value.array_elements()
+    }
+}
+#[cfg(feature = "chrono")]
+from_sql_array!(
+    chrono::NaiveDate,
+    chrono::NaiveTime,
+    chrono::NaiveDateTime,
+    chrono::DateTime<chrono::Utc>,
+    chrono::DateTime<chrono::FixedOffset>
+);
+#[cfg(feature = "uuid")]
+from_sql_array!(uuid::Uuid);
+#[cfg(feature = "decimal")]
+from_sql_array!(rust_decimal::Decimal);
+
+/// Bind a slice or `Vec` of these as an array literal, each element written as it binds alone.
+#[cfg(any(feature = "chrono", feature = "uuid", feature = "decimal"))]
+macro_rules! to_sql_array_of {
+    ($($t:ty),*) => {$(
+        impl crate::value::ToSql for [$t] {
+            fn to_sql_text(&self) -> Option<Vec<u8>> {
+                Some(crate::value::array_literal(
+                    self.iter().map(crate::value::ToSql::to_sql_text),
+                ))
+            }
+            fn type_tag(&self) -> crate::protocol::TypeTag {
+                crate::protocol::TypeTag::Array
+            }
+        }
+        impl crate::value::ToSql for Vec<$t> {
+            fn to_sql_text(&self) -> Option<Vec<u8>> {
+                self.as_slice().to_sql_text()
+            }
+            fn type_tag(&self) -> crate::protocol::TypeTag {
+                crate::protocol::TypeTag::Array
+            }
+        }
+    )*};
+}
+#[cfg(feature = "chrono")]
+to_sql_array_of!(
+    chrono::NaiveDate,
+    chrono::NaiveTime,
+    chrono::NaiveDateTime,
+    chrono::DateTime<chrono::Utc>
+);
+#[cfg(feature = "uuid")]
+to_sql_array_of!(uuid::Uuid);
+#[cfg(feature = "decimal")]
+to_sql_array_of!(rust_decimal::Decimal);
 
 /// Declare a type tag for a value rendered through `Display`.
 #[cfg(any(feature = "uuid", feature = "decimal"))]
@@ -167,7 +230,7 @@ macro_rules! to_sql_text_as {
 }
 
 #[cfg(feature = "chrono")]
-mod chrono_types {
+pub(crate) mod chrono_types {
     use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 
     use super::{mismatch, text_of};
@@ -229,7 +292,7 @@ mod chrono_types {
 
     /// A date whose year has more than four digits (`10000-01-01`) carries an explicit sign for
     /// the parser (`+10000-01-01`).
-    fn wide_year(s: &str) -> std::borrow::Cow<'_, str> {
+    pub(crate) fn wide_year(s: &str) -> std::borrow::Cow<'_, str> {
         match s.find('-') {
             Some(i) if i > 4 && s.as_bytes()[..i].iter().all(u8::is_ascii_digit) => {
                 std::borrow::Cow::Owned(format!("+{s}"))
@@ -264,7 +327,7 @@ mod chrono_types {
 
     /// A `TIMESTAMPTZ` text: `YYYY-MM-DD HH:MM:SS[.f]` and an offset of `+HH`, `+HH:MM` or
     /// `+HH:MM:SS`.
-    fn parse_timestamptz(s: &str) -> Option<DateTime<FixedOffset>> {
+    pub(crate) fn parse_timestamptz(s: &str) -> Option<DateTime<FixedOffset>> {
         let split = s.rfind(['+', '-']).filter(|&i| i > 10)?;
         let (local, offset) = s.split_at(split);
         let sign = if offset.starts_with('-') { -1 } else { 1 };

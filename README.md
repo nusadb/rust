@@ -1,7 +1,7 @@
 # nusadb: native Rust driver and ORM for NusaDB
 
 `nusadb` is a fast, stable, dependency-light Rust client for NusaDB. It speaks the
-[Nusa Wire Protocol](https://github.com/nusadb/nusadb/blob/master/docs/wire-protocol.md) (`PROTOCOL_VERSION 1.1`) directly over TCP. It
+[Nusa Wire Protocol](https://github.com/nusadb/nusadb/blob/master/docs/wire-protocol.md) (`PROTOCOL_VERSION 1.3`, and older servers) directly over TCP. It
 does **not** link the engine or use C bindings, and needs an async runtime only for the `async`
 feature.
 
@@ -9,7 +9,7 @@ Framing is buffered, values decode straight to Rust types, and sockets run with 
 library path does not panic: decoding is bounds-checked and SCRAM verification is constant-time.
 Because a driver carries SQL text, it supports every query the server accepts, from DDL and DML to
 joins, CTEs, window functions, subqueries, set operations, transactions and stored procedures, and
-it decodes all 16 wire value types.
+it decodes all 27 wire value types, from text or binary results.
 
 > Standalone crate: it has its own `[workspace]`, so it builds and publishes independently of the
 > NusaDB engine workspace.
@@ -18,10 +18,10 @@ it decodes all 16 wire value types.
 
 ```toml
 [dependencies]
-nusadb = "0.1"                                            # sync, plaintext (default)
-# nusadb = { version = "0.1", features = ["tls"] }        # + sync TLS
-# nusadb = { version = "0.1", features = ["async"] }      # + Tokio async API
-# nusadb = { version = "0.1", features = ["async-tls"] }  # + async over TLS
+nusadb = "0.1.2"                                            # sync, plaintext (default)
+# nusadb = { version = "0.1.2", features = ["tls"] }        # + sync TLS
+# nusadb = { version = "0.1.2", features = ["async"] }      # + Tokio async API
+# nusadb = { version = "0.1.2", features = ["async-tls"] }  # + async over TLS
 ```
 
 ### Features
@@ -32,10 +32,10 @@ nusadb = "0.1"                                            # sync, plaintext (def
 | `tls` | sync TLS 1.3 (rustls / `ring`) |
 | `async` | async API on Tokio (`AsyncConnection`, `AsyncPool`) |
 | `async-tls` | async + TLS (`async` + `tls` + tokio-rustls) |
-| `chrono` | `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ` as `chrono` types |
+| `chrono` | `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ` as `chrono` types, and ranges of them |
 | `uuid` | `UUID` as `uuid::Uuid` |
 | `json` | `JSON` as `serde_json::Value`, or any serde type through `nusadb::Json<T>` |
-| `decimal` | `NUMERIC` as `rust_decimal::Decimal` |
+| `decimal` | `NUMERIC` as `rust_decimal::Decimal`, and `NUMRANGE` as `Range<Decimal>` |
 | `tracing` | a `DEBUG` event per statement and connect through `tracing` |
 
 ## Quick start
@@ -75,6 +75,8 @@ nusadbs://app@db.example.com/shop                  TLS, verified against the pub
 | `tls` | `tls` | `disable`, `require` (public roots) or `insecure` (no verification; tests only) |
 | `tls_ca` | `tls.ca_cert_pem` | PEM file of CA certificates to trust instead of the public roots |
 | `tls_cert`, `tls_key` | `tls.client_cert_pem`, `tls.client_key_pem` | client certificate and key, for a server that requires one |
+| `binary_results` | `binary_results` | `true` asks for results in the binary format (default `false`) |
+| `prepare_threshold` | `prepare_threshold` | runs of the same parameterized SQL before it is prepared (default `5`; `none` never) |
 
 Durations are seconds (`30`) or carry a unit (`500ms`, `30s`, `5min`, `1h`). Percent-encode reserved
 characters in the user, password and database. An unknown key is an error, not ignored. The
@@ -118,14 +120,43 @@ Results decode to native Rust via the protocol-1.1 typed column metadata:
 | `TIMESTAMPTZ` | `Value::Typed { tag, text }` | `String`; `chrono::DateTime<Utc>` / `DateTime<FixedOffset>` with `chrono` |
 | `UUID` | `Value::Typed { tag, text }` | `String`; `uuid::Uuid` with `uuid` |
 | `JSON` | `Value::Typed { tag, text }` | `String`; `serde_json::Value` / `nusadb::Json<T>` with `json` |
-| `ARRAY` | `Value::Typed { tag, text }` | `String`, `Vec<T>`, `Vec<Option<T>>` for `i64`, `i32`, `i16`, `f64`, `f32`, `bool`, `String` |
+| `ARRAY` | `Value::Typed { tag, text }` | `String`, `Vec<Value>`, `Vec<T>` and `Vec<Option<T>>` for `i64`, `i32`, `i16`, `i8`, `f64`, `f32`, `bool`, `String`, and with features the `chrono` types, `Uuid` and `Decimal` |
 | `INTERVAL`/`VECTOR` | `Value::Typed { tag, text }` | `String` |
+| `INET` | `Value::Typed { tag, text }` | `std::net::IpAddr` (a single host), `nusadb::IpNet` (an address with its prefix) |
+| `CIDR` | `Value::Typed { tag, text }` | `nusadb::Cidr`, `nusadb::IpNet` |
+| `MACADDR`/`MACADDR8` | `Value::Typed { tag, text }` | `nusadb::MacAddr` |
+| `BIT`/`VARBIT` | `Value::Typed { tag, text }` | `nusadb::BitString` |
+| `RANGE` | `Value::Typed { tag, text }` | `nusadb::Range<T>` for `i32`, `i64`, and with features `Decimal`, `NaiveDate`, `NaiveDateTime`, `DateTime<Utc>` |
+| `GEOMETRY`/`TSVECTOR`/`TSQUERY`/`XML` | `Value::Typed { tag, text }` | `String`, `nusadb::Geometry`, `TsVector`, `TsQuery`, `Xml` |
 
 Parameters declare their type, so the server binds each as exactly that type: a `&str` binds as
 `TEXT` even when it looks like a number. The same Rust types work as parameters. Times carry
 microsecond precision; a `TIMESTAMPTZ` is sent as UTC and keeps its exact instant.
 
-`result.column_types` exposes each column's `TypeTag` (like JDBC `getColumnTypeName`).
+`result.column_types` exposes each column's `TypeTag`. The driver asks for protocol minor 3, so an
+array column reports its element type, `TypeTag::ArrayOf(element)` (`INT[]` is `ArrayOf(0x02)`); a
+1.1 server reports the plain `TypeTag::Array`, and `TypeTag::is_array()` covers both. Array elements
+are decoded at their element type (`Value::array_elements`, `Vec<Value>`).
+
+A `Range<T>` is empty or two bounds, each `Bound::Included`, `Bound::Excluded` or `Bound::Unbounded`,
+and reads and writes the canonical text (`[1,10)`, `(,5]`, `empty`). The server stores an integer or
+date range in its `[)` form, so `[1,10]` reads back as `[1,11)`. A `BitString` binds as `VARBIT`; the
+server takes one into a `BIT(n)` column through a cast (`$1::bit(4)`).
+
+```rust
+use std::net::IpAddr;
+use nusadb::{Cidr, IpNet, MacAddr, Range};
+
+let host: IpAddr = "10.0.0.7".parse()?;
+let net: Cidr = "10.0.0.0/8".parse()?;
+conn.query_params(
+    "INSERT INTO hosts (addr, net, mac, ports) VALUES ($1, $2, $3, $4)",
+    &[&host, &net, &"08:00:2b:01:02:03".parse::<MacAddr>()?, &Range::closed_open(8000_i32, 9000)],
+)?;
+let row = &conn.query("SELECT addr, net, ports FROM hosts")?.rows[0];
+let ports: Range<i32> = row.get(2)?;
+assert!(ports.contains(&8080));
+```
 
 `BYTEA` round-trips as raw bytes: a `Vec<u8>` / `&[u8]` parameter binds as the `\x<hex>` text form
 (coerced into the `BYTEA` column), and a `BYTES` column decodes back to `Value::Bytes` / `Vec<u8>`.
@@ -141,7 +172,72 @@ conn.close_prepared(&stmt)?;   // free it on the server
 
 `prepare_cached(sql)` returns the statement this connection already prepared for the same SQL,
 preparing it on first use. A connection keeps up to `STATEMENT_CACHE_SIZE` (256) of them and closes
-the oldest past that; a closed statement still works and is prepared again when next used.
+the least recently used past that; a closed statement still works and is prepared again when next
+used.
+
+`query_params` prepares on its own: once the same SQL has run `prepare_threshold` times (5 by
+default) it is prepared and kept in the same cache, and later runs only bind it. If the server no
+longer has the statement, it is prepared again and the call retried once, unless the error failed a
+transaction. Set `prepare_threshold: None` (or `?prepare_threshold=none`) to turn this off, or call
+`set_prepare_threshold` on a connection.
+
+## Batches and pipelines
+
+`execute_many` runs one statement once per row of parameters. The executions are pipelined (up to
+256 go out before their replies are read), the statement is parsed again only when a row's parameter
+types change, and the call returns the total of the affected rows. The first error stops the batch
+and is returned; outside a transaction the rows before it have committed, so wrap the call in a
+transaction to make it all or nothing.
+
+```rust
+let rows: Vec<[&dyn nusadb::ToSql; 2]> = vec![[&1_i64, &"ann"], [&2_i64, &"bob"]];
+let inserted = conn.execute_many("INSERT INTO users VALUES ($1, $2)", &rows)?;
+```
+
+A `Pipeline` queues different statements and runs them together, returning one result each:
+
+```rust
+use nusadb::Pipeline;
+
+let mut pipeline = Pipeline::new();
+pipeline
+    .push("UPDATE stock SET qty = qty - $1 WHERE id = $2", &[&1_i64, &7_i64])?
+    .push("INSERT INTO orders (item) VALUES ($1)", &[&7_i64])?
+    .push("SELECT qty FROM stock WHERE id = $1", &[&7_i64])?;
+let results = conn.run_pipeline(&pipeline)?;
+```
+
+When a statement fails the server skips the rest, and the error is `Error::Pipeline { index, source,
+completed }`: which statement failed, why, and the results of the ones before it.
+
+## Server-side cursors
+
+A cursor keeps a query's result on the server and hands it over a few rows at a time. Without
+`hold` it lives until its transaction ends (declaring one outside a transaction fails with SQLSTATE
+`25P01`); with `hold` it outlives the transaction and works outside one.
+
+```rust
+use nusadb::{CursorOptions, ScrollMode};
+
+let mut tx = conn.start_transaction()?;
+let mut cur = tx.declare_cursor_with(
+    "big",
+    "SELECT id, total FROM orders WHERE day = $1 ORDER BY id",
+    &[&day],
+    CursorOptions::new().scroll(true).itersize(500),
+)?;
+let first = cur.fetch(10)?;           // the next 10 rows
+for row in cur.by_ref().take(1000) {  // iterating reads 500 at a time
+    let row = row?;
+}
+cur.scroll(0, ScrollMode::Absolute)?; // back to the start (returns false past either end)
+let rest = cur.fetch_all()?;
+cur.close()?;
+tx.commit()?;
+```
+
+`AsyncConnection::declare_cursor` returns an `AsyncCursor` with the same calls (`next().await` in
+place of the iterator). Cursor rows come in the text format.
 
 ## Streaming large results
 
@@ -460,17 +556,124 @@ an RLS-protected table) returns an error. Either way the connection is left read
 statement. `AsyncConnection` exposes the same `copy_in` / `copy_out` over Tokio (an `AsyncRead`
 source, an `AsyncWrite` sink) with the `async` feature.
 
+The row helpers do the formatting. `copy_in_rows` writes each value as it binds as a parameter
+(escaping tabs, newlines and backslashes), and `copy_out_rows` returns each field's text, `None` for
+`NULL`. The binary helpers read and write the binary stream (`WITH (FORMAT binary)`), given each
+column's type; a value that is not of its column's type is refused before anything is sent, and the
+stream read back is checked strictly (signature, flags, field counts, field widths, trailer).
+
+```rust
+use nusadb::TypeTag;
+
+let rows: Vec<[&dyn nusadb::ToSql; 2]> = vec![[&1_i64, &"tab\there"], [&2_i64, &Option::<&str>::None]];
+conn.copy_in_rows("COPY users (id, name) FROM STDIN", &rows)?;
+let text = conn.copy_out_rows("COPY users TO STDOUT")?;           // Vec<Vec<Option<String>>>
+
+let types = [TypeTag::Int, TypeTag::Text];
+let values = conn.copy_out_binary("COPY users TO STDOUT WITH (FORMAT binary)", &types)?;
+conn.copy_in_binary("COPY archive FROM STDIN WITH (FORMAT binary)", &types, &values)?;
+```
+
+A helper refuses (with `Error::Usage`) a `COPY` whose format or direction does not match it, and
+ends the exchange cleanly.
+
+## Binary results
+
+Results normally come as text. With `Config::binary_results` (or `?binary_results=true`, or
+`set_binary_results`) every statement sent through the extended protocol asks for the binary format
+instead, and `query_binary` does so for one call. The values decode exactly as their text forms do,
+so switching never changes what you read; binary skips parsing numbers, dates and times as text.
+Plain `query` calls and cursor fetches stay text.
+
+## Building SQL safely
+
+Bind values as parameters wherever you can. For what a parameter cannot carry (a table or column
+chosen at run time, a value in DDL), `nusadb::sql` quotes it:
+
+```rust
+use nusadb::sql::Sql;
+
+let query = Sql::raw("SELECT {} FROM {} WHERE {} = {}").format(&[
+    Sql::join(", ", [Sql::ident("id")?, Sql::ident("Display Name")?]),
+    Sql::name("shop.items")?,
+    Sql::ident("status")?,
+    Sql::literal(&"it's paid")?,
+])?;
+conn.query(query.as_str())?;
+```
+
+Identifiers are always double-quoted and literals single-quoted, with quotes doubled, so a name or
+value can never end its quoting. A literal keeps its type (`'2024-01-01'::DATE`), and text holding a
+NUL character is refused. The ORM quotes through the same rules.
+
+## Composite types
+
+`composite_type(name)` reads a composite type's fields and their types from the server (its
+definition is in a catalog only a superuser may read; `CompositeType::new` builds one by hand). It
+then parses a value of the type into a `Record`, each field at its type:
+
+```rust
+use nusadb::{FromRecord, Record};
+
+struct Point { x: i64, label: Option<String> }
+impl FromRecord for Point {
+    fn from_record(r: &Record) -> nusadb::Result<Self> {
+        Ok(Self { x: r.get_by_name("x")?, label: r.get_by_name("label")? })
+    }
+}
+
+let point_type = conn.composite_type("point2")?;
+let row = &conn.query("SELECT location FROM places")?.rows[0];
+let point: Point = point_type.decode(row.value(0).unwrap())?;
+```
+
+A `Record` read straight from a column (`row.get::<Record>(i)`) has text fields, which `get::<T>`
+still converts.
+
+## Notices
+
+From protocol 1.3 the server sends notices: warnings and notes that do not fail the statement. They
+can arrive with any reply, during `COPY`, or while the connection is idle. `notices()` drains the
+ones received, or `set_notice_handler` passes each to a function as it arrives. `Connection`,
+`AsyncConnection` and `AsyncClient` all collect them; an older server sends none.
+
+```rust
+conn.execute("DROP TABLE IF EXISTS scratch")?;
+for notice in conn.notices() {
+    println!("{} {}: {}", notice.severity, notice.code, notice.message);
+}
+conn.set_notice_handler(Some(Box::new(|n| eprintln!("server: {n}"))));
+```
+
+## Two-phase commit
+
+```rust
+let mut tx = conn.start_transaction()?;
+tx.execute("UPDATE accounts SET balance = balance - 10 WHERE id = 1")?;
+tx.prepare("transfer-42")?;              // PREPARE TRANSACTION 'transfer-42'
+
+// later, from this or another connection, outside a transaction:
+for pending in conn.prepared_transactions()? {
+    println!("{} prepared at {} by {}", pending.gid, pending.prepared, pending.owner);
+}
+conn.commit_prepared("transfer-42")?;    // or rollback_prepared
+```
+
+The id is sent as a quoted literal; an empty id, one over 200 bytes, or one with a NUL character is
+refused. `AsyncConnection` has `prepare_transaction`, `commit_prepared`, `rollback_prepared` and
+`prepared_transactions`.
+
 ## Status & roadmap
 
 Supported today: trust + SCRAM auth, **TLS 1.3** (feature `tls`), simple & extended
-(parameterized/prepared) queries, a per-connection statement cache, streamed results, all value
-types, transactions (closure or guard, isolation levels, savepoints), SQLSTATE error helpers,
-connection pooling with timeouts and cleanup on return, a shared pipelined async client,
-statement timeouts, TCP keepalive, client certificates, `tracing` events, cancellation, **`COPY` FROM/TO** (bulk load/export, sync **and** async), the ORM
-builders, and a full **async** API on Tokio (features `async` / `async-tls`).
-
-Not yet: binary result formats (text is used throughout, and is lossless for every type). An additive
-follow-up; it does not change the surface above.
+(parameterized/prepared) queries, a per-connection statement cache with automatic preparing,
+streamed results, server-side cursors, batches and pipelines, all value types in text or binary
+results, transactions (closure or guard, isolation levels, savepoints, two-phase commit), notices,
+SQLSTATE error helpers, connection pooling with timeouts and cleanup on return, a shared pipelined
+async client, statement timeouts, TCP keepalive, client certificates, `tracing` events,
+cancellation, **`COPY` FROM/TO** in text and binary (raw bytes or rows, sync **and** async), safe SQL
+composition, composite types, the ORM builders, and a full **async** API on Tokio (features
+`async` / `async-tls`).
 
 ## Testing
 
