@@ -6,10 +6,10 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
-use crate::binary::{format_mac, host_bits_clear, parse_inet, parse_mac};
 use crate::error::{Error, Result};
-use crate::protocol::TypeTag;
-use crate::value::{FromSql, ToSql, Value};
+use crate::types::value::{FromSql, ToSql, Value};
+use crate::wire::binary::{format_mac, host_bits_clear, parse_inet, parse_mac};
+use crate::wire::protocol::TypeTag;
 
 fn text<'a>(value: &'a Value, to: &str) -> Result<&'a str> {
     match value {

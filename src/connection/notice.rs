@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use crate::error::Result;
-use crate::protocol::Reader;
+use crate::wire::protocol::Reader;
 
 /// A notice from the server: `NoticeResponse` (`N`), `[severity:Str][code:Str][message:Str]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +89,7 @@ mod tests {
             send_and_sync::<crate::AsyncPool>();
         }
     }
-    use crate::protocol::Writer;
+    use crate::wire::protocol::Writer;
     use std::sync::{Arc, Mutex};
 
     #[test]

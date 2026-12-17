@@ -5,10 +5,10 @@ use std::fmt;
 use std::ops::Bound;
 use std::str::FromStr;
 
-use crate::binary::split_range_bounds;
 use crate::error::{Error, Result};
-use crate::protocol::TypeTag;
-use crate::value::{FromSql, ToSql, Value};
+use crate::types::value::{FromSql, ToSql, Value};
+use crate::wire::binary::split_range_bounds;
+use crate::wire::protocol::TypeTag;
 
 /// A type that can be a range bound: how one bound is written in a range's text and read back.
 /// Implemented for `i32`, `i64`, and with their features `rust_decimal::Decimal`,
@@ -60,7 +60,7 @@ mod chrono_bounds {
 
     use super::{bad_bound, RangeBound};
     use crate::error::Result;
-    use crate::types::chrono_types::{parse_timestamptz, wide_year};
+    use crate::types::external::chrono_types::{parse_timestamptz, wide_year};
 
     impl RangeBound for NaiveDate {
         fn format_bound(&self) -> String {

@@ -50,27 +50,15 @@
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
-mod binary;
-mod composite;
-mod connection;
-mod copy;
-mod cursor;
-mod error;
-mod net;
-mod notice;
-mod pipeline;
-mod pool;
-mod protocol;
-mod range;
-mod scram;
-mod text_types;
-mod tls;
-mod trace;
-mod transaction;
+// The wire protocol: framing, binary values and SCRAM.
+mod wire;
+// Sockets and TLS.
 mod transport;
-mod twophase;
+// The blocking connection and what runs on it: cursors, COPY, pipelines, pools, transactions.
+mod connection;
+// Values: the Value type, conversions, and the network, range, text and composite types.
+mod error;
 mod types;
-mod value;
 
 pub mod sql;
 
@@ -85,36 +73,34 @@ pub mod orm;
 pub mod aio;
 
 #[cfg(feature = "async")]
-mod client;
+pub use aio::client::AsyncClient;
 #[cfg(feature = "async")]
 pub use aio::{AsyncConnection, AsyncPool, AsyncPooled, AsyncRowStream};
 #[cfg(feature = "async")]
-pub use client::AsyncClient;
-#[cfg(feature = "async")]
-pub use cursor::AsyncCursor;
+pub use connection::cursor::AsyncCursor;
 
-pub use composite::{split_record, CompositeField, CompositeType, FromRecord, Record};
+pub use connection::cursor::{Cursor, CursorOptions, ScrollMode};
+pub use connection::notice::{Notice, NoticeHandler};
+pub use connection::pipeline::Pipeline;
+pub use connection::pool::{Pool, PoolOptions, PooledConnection};
+pub use connection::transaction::{IsolationLevel, Transaction, TransactionBuilder};
+pub use connection::twophase::{PreparedTransaction, MAX_GID_LEN};
 pub use connection::{
     CancelHandle, Config, Connection, Notification, Prepared, QueryResult, Row, RowStream,
     DEFAULT_PREPARE_THRESHOLD, STATEMENT_CACHE_SIZE,
 };
-pub use cursor::{Cursor, CursorOptions, ScrollMode};
 pub use error::{Error, Result};
-pub use net::{Cidr, IpNet, MacAddr};
-pub use notice::{Notice, NoticeHandler};
 pub use orm::{Delete, FromRow, Insert, Select, Update};
-pub use pipeline::Pipeline;
-pub use pool::{Pool, PoolOptions, PooledConnection};
-pub use protocol::{TransactionStatus, TypeTag};
-pub use range::{Range, RangeBound};
-pub use text_types::{BitString, Geometry, TsQuery, TsVector, Xml};
-pub use tls::TlsConfig;
-pub use transaction::{IsolationLevel, Transaction, TransactionBuilder};
-pub use twophase::{PreparedTransaction, MAX_GID_LEN};
-pub use value::{FromSql, ToSql, Value};
+pub use transport::tls::TlsConfig;
+pub use types::composite::{split_record, CompositeField, CompositeType, FromRecord, Record};
+pub use types::network::{Cidr, IpNet, MacAddr};
+pub use types::range::{Range, RangeBound};
+pub use types::text::{BitString, Geometry, TsQuery, TsVector, Xml};
+pub use types::value::{FromSql, ToSql, Value};
+pub use wire::protocol::{TransactionStatus, TypeTag};
 
 #[cfg(feature = "json")]
-pub use types::Json;
+pub use types::external::Json;
 
 /// Open a connection from a `nusadb://[user[:password]@]host[:port]/database` URL.
 ///

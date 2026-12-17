@@ -1,24 +1,32 @@
 //! A single connection to a NusaDB server: TCP + handshake (trust or SCRAM-SHA-256), simple and
 //! extended (parameterized / prepared) queries, and transaction control.
 
+pub(crate) mod copy;
+pub(crate) mod cursor;
+pub(crate) mod notice;
+pub(crate) mod pipeline;
+pub(crate) mod pool;
+pub(crate) mod trace;
+pub(crate) mod transaction;
+pub(crate) mod twophase;
+
 use std::collections::VecDeque;
 use std::io::BufReader;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::copy;
+use crate::connection::notice::{decode_notice, Notice, NoticeHandler, NoticeSink};
+use crate::connection::pipeline::Pipeline;
 use crate::error::{Error, Result};
-use crate::notice::{decode_notice, Notice, NoticeHandler, NoticeSink};
-use crate::pipeline::{self, Pipeline};
-use crate::protocol::{
+use crate::transport::tls::TlsConfig;
+use crate::transport::Transport;
+use crate::types::value::{ToSql, Value};
+use crate::wire::protocol::{
     self, auth, backend, frontend, Frame, Reader, TransactionStatus, TypeTag, Writer,
     PROTOCOL_MAGIC, PROTOCOL_MAJOR, PROTOCOL_MINOR, SCRAM_MECHANISM,
 };
-use crate::scram::Scram;
-use crate::tls::TlsConfig;
-use crate::transport::Transport;
-use crate::value::{ToSql, Value};
+use crate::wire::scram::Scram;
 
 /// How to reach and authenticate to a server.
 #[derive(Debug, Clone)]
@@ -360,7 +368,7 @@ impl Row {
     }
 
     /// Read column `idx` into `T`.
-    pub fn get<T: crate::value::FromSql>(&self, idx: usize) -> Result<T> {
+    pub fn get<T: crate::types::value::FromSql>(&self, idx: usize) -> Result<T> {
         let v = self
             .values
             .get(idx)
@@ -369,7 +377,7 @@ impl Row {
     }
 
     /// Read the column named `name` into `T`.
-    pub fn get_by_name<T: crate::value::FromSql>(&self, name: &str) -> Result<T> {
+    pub fn get_by_name<T: crate::types::value::FromSql>(&self, name: &str) -> Result<T> {
         let idx = self
             .columns
             .iter()
@@ -544,9 +552,9 @@ impl Connection {
 
     /// Open a connection from an explicit [`Config`].
     pub fn connect_config(config: &Config) -> Result<Self> {
-        let started = crate::trace::start();
+        let started = crate::connection::trace::start();
         let result = Self::connect_untraced(config);
-        crate::trace::connected(
+        crate::connection::trace::connected(
             &config.host,
             config.port,
             &config.database,
@@ -767,9 +775,9 @@ impl Connection {
 
     /// Run a simple (text) query with no parameters.
     pub fn query(&mut self, sql: &str) -> Result<QueryResult> {
-        let started = crate::trace::start();
+        let started = crate::connection::trace::start();
         let result = self.query_untraced(sql);
-        crate::trace::finished("query", sql, started, &result);
+        crate::connection::trace::finished("query", sql, started, &result);
         result
     }
 
@@ -781,9 +789,9 @@ impl Connection {
 
     /// Run a query with positional `$1..$n` parameters (extended protocol; one-shot unnamed statement).
     pub fn query_params(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<QueryResult> {
-        let started = crate::trace::start();
+        let started = crate::connection::trace::start();
         let result = self.query_params_untraced(sql, params);
-        crate::trace::finished("query_params", sql, started, &result);
+        crate::connection::trace::finished("query_params", sql, started, &result);
         result
     }
 
@@ -797,9 +805,9 @@ impl Connection {
     /// # Errors
     /// As [`Self::query_params`].
     pub fn query_binary(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<QueryResult> {
-        let started = crate::trace::start();
+        let started = crate::connection::trace::start();
         let result = self.run_params(sql, params, true);
-        crate::trace::finished("query_binary", sql, started, &result);
+        crate::connection::trace::finished("query_binary", sql, started, &result);
         result
     }
 
@@ -922,9 +930,9 @@ impl Connection {
     /// Prepare a statement once for repeated execution (extended protocol). Reuse it with
     /// [`Self::query_prepared`].
     pub fn prepare(&mut self, sql: &str) -> Result<Prepared> {
-        let started = crate::trace::start();
+        let started = crate::connection::trace::start();
         let result = self.prepare_untraced(sql);
-        crate::trace::finished("prepare", sql, started, &result);
+        crate::connection::trace::finished("prepare", sql, started, &result);
         result
     }
 
@@ -1028,9 +1036,9 @@ impl Connection {
         stmt: &Prepared,
         params: &[&dyn ToSql],
     ) -> Result<QueryResult> {
-        let started = crate::trace::start();
+        let started = crate::connection::trace::start();
         let result = self.query_prepared_untraced(stmt, params);
-        crate::trace::finished("query_prepared", stmt.sql(), started, &result);
+        crate::connection::trace::finished("query_prepared", stmt.sql(), started, &result);
         result
     }
 
@@ -1104,9 +1112,9 @@ impl Connection {
         R: AsRef<[P]>,
         P: ToSql,
     {
-        let started = crate::trace::start();
+        let started = crate::connection::trace::start();
         let result = self.execute_many_untraced(sql, rows);
-        crate::trace::finished("execute_many", sql, started, &result);
+        crate::connection::trace::finished("execute_many", sql, started, &result);
         result
     }
 
@@ -1143,9 +1151,9 @@ impl Connection {
     /// [`Error::Pipeline`] when a statement fails: it names the statement and holds the results
     /// of the ones before it; the ones after it did not run. An I/O error otherwise.
     pub fn run_pipeline(&mut self, pipeline: &Pipeline) -> Result<Vec<QueryResult>> {
-        let started = crate::trace::start();
+        let started = crate::connection::trace::start();
         let result = self.run_pipeline_untraced(pipeline);
-        crate::trace::finished("run_pipeline", "", started, &result);
+        crate::connection::trace::finished("run_pipeline", "", started, &result);
         result
     }
 
@@ -1490,7 +1498,7 @@ impl Connection {
     /// [`Error::TransactionRolledBack`] when a statement in it had failed, so the server rolled
     /// it back instead of committing (its work is gone); otherwise a server or I/O error.
     pub fn commit(&mut self) -> Result<()> {
-        crate::transaction::committed(&self.query("COMMIT")?.tag)
+        crate::connection::transaction::committed(&self.query("COMMIT")?.tag)
     }
 
     /// Roll back the open transaction (`ROLLBACK`).
@@ -2107,8 +2115,8 @@ fn build_transport(tcp: TcpStream, config: &Config) -> Result<Transport> {
     };
     #[cfg(feature = "tls")]
     {
-        let client_config = crate::tls::client_config(tls)?;
-        let server_name = crate::tls::server_name(&config.host)?;
+        let client_config = crate::transport::tls::client_config(tls)?;
+        let server_name = crate::transport::tls::server_name(&config.host)?;
         let conn = rustls::ClientConnection::new(client_config, server_name)
             .map_err(|e| Error::Protocol(format!("TLS handshake setup: {e}")))?;
         Ok(Transport::Tls(Box::new(rustls::StreamOwned::new(

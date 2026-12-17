@@ -11,14 +11,14 @@ use tokio::io::{AsyncWriteExt as _, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::aio::{read_frame, write_frames, AsyncConnection, AsyncTransport};
+use crate::connection::notice::{decode_notice, Notice, NoticeHandler, NoticeSink};
 use crate::connection::{
     bind_frame, decode_notification, describe_portal, execute_portal, param_tags, parse_frame,
     CancelHandle, Config, Notification, QueryResult, ResultAccumulator,
 };
 use crate::error::{Error, Result};
-use crate::notice::{decode_notice, Notice, NoticeHandler, NoticeSink};
-use crate::protocol::{backend, frontend, Writer};
-use crate::value::ToSql;
+use crate::types::value::ToSql;
+use crate::wire::protocol::{backend, frontend, Writer};
 
 type Reply = oneshot::Sender<Result<QueryResult>>;
 
@@ -163,11 +163,11 @@ impl AsyncClient {
     /// # Errors
     /// A server error, or [`Error::Protocol`] once the connection is broken.
     pub async fn query(&self, sql: &str) -> Result<QueryResult> {
-        let started = crate::trace::start();
+        let started = crate::connection::trace::start();
         let result = self
             .request(Writer::new().str(sql).frame(frontend::QUERY), false)
             .await;
-        crate::trace::finished("query", sql, started, &result);
+        crate::connection::trace::finished("query", sql, started, &result);
         result
     }
 
@@ -177,13 +177,13 @@ impl AsyncClient {
     /// A parameter that cannot be rendered, a server error, or [`Error::Protocol`] once the
     /// connection is broken.
     pub async fn query_params(&self, sql: &str, params: &[&dyn ToSql]) -> Result<QueryResult> {
-        let started = crate::trace::start();
+        let started = crate::connection::trace::start();
         let binary = self.shared.binary;
         let result = match encode(sql, params, binary) {
             Ok(frames) => self.request(frames, binary).await,
             Err(e) => Err(e),
         };
-        crate::trace::finished("query_params", sql, started, &result);
+        crate::connection::trace::finished("query_params", sql, started, &result);
         result
     }
 

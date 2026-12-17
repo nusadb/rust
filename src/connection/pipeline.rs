@@ -5,8 +5,8 @@
 use crate::connection::{bind_frame, describe_portal, execute_portal, param_tags, parse_frame};
 use crate::connection::{decode_error, QueryResult, Row, StreamState, StreamStep};
 use crate::error::{Error, Result};
-use crate::protocol::{backend, frontend, Frame, Reader, Writer};
-use crate::value::ToSql;
+use crate::types::value::ToSql;
+use crate::wire::protocol::{backend, frontend, Frame, Reader, Writer};
 
 /// How many statements go out before their replies are read. Past this, the replies of a long
 /// batch could fill the socket while the driver is still writing, and both sides would wait.

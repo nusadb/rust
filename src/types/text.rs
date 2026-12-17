@@ -5,8 +5,8 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::error::{Error, Result};
-use crate::protocol::TypeTag;
-use crate::value::{FromSql, ToSql, Value};
+use crate::types::value::{FromSql, ToSql, Value};
+use crate::wire::protocol::TypeTag;
 
 fn text_of<'a>(value: &'a Value, to: &str) -> Result<&'a str> {
     match value {

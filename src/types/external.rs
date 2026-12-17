@@ -6,7 +6,7 @@
 //! server binds it as exactly that type.
 
 use crate::error::{Error, Result};
-use crate::value::{FromSql, Value};
+use crate::types::value::{FromSql, Value};
 
 /// The text a non-`NULL` value carries, whatever its declared type.
 fn text_of(value: &Value) -> Option<&str> {
@@ -182,22 +182,22 @@ from_sql_array!(rust_decimal::Decimal);
 #[cfg(any(feature = "chrono", feature = "uuid", feature = "decimal"))]
 macro_rules! to_sql_array_of {
     ($($t:ty),*) => {$(
-        impl crate::value::ToSql for [$t] {
+        impl crate::types::value::ToSql for [$t] {
             fn to_sql_text(&self) -> Option<Vec<u8>> {
-                Some(crate::value::array_literal(
-                    self.iter().map(crate::value::ToSql::to_sql_text),
+                Some(crate::types::value::array_literal(
+                    self.iter().map(crate::types::value::ToSql::to_sql_text),
                 ))
             }
-            fn type_tag(&self) -> crate::protocol::TypeTag {
-                crate::protocol::TypeTag::Array
+            fn type_tag(&self) -> crate::wire::protocol::TypeTag {
+                crate::wire::protocol::TypeTag::Array
             }
         }
-        impl crate::value::ToSql for Vec<$t> {
+        impl crate::types::value::ToSql for Vec<$t> {
             fn to_sql_text(&self) -> Option<Vec<u8>> {
                 self.as_slice().to_sql_text()
             }
-            fn type_tag(&self) -> crate::protocol::TypeTag {
-                crate::protocol::TypeTag::Array
+            fn type_tag(&self) -> crate::wire::protocol::TypeTag {
+                crate::wire::protocol::TypeTag::Array
             }
         }
     )*};
@@ -218,11 +218,11 @@ to_sql_array_of!(rust_decimal::Decimal);
 #[cfg(any(feature = "uuid", feature = "decimal"))]
 macro_rules! to_sql_text_as {
     ($tag:expr; $($t:ty),*) => {$(
-        impl $crate::value::ToSql for $t {
+        impl $crate::types::value::ToSql for $t {
             fn to_sql_text(&self) -> Option<Vec<u8>> {
                 Some(self.to_string().into_bytes())
             }
-            fn type_tag(&self) -> $crate::protocol::TypeTag {
+            fn type_tag(&self) -> $crate::wire::protocol::TypeTag {
                 $tag
             }
         }
@@ -235,8 +235,8 @@ pub(crate) mod chrono_types {
 
     use super::{mismatch, text_of};
     use crate::error::Result;
-    use crate::protocol::TypeTag;
-    use crate::value::{FromSql, ToSql, Value};
+    use crate::types::value::{FromSql, ToSql, Value};
+    use crate::wire::protocol::TypeTag;
 
     impl ToSql for NaiveDate {
         fn to_sql_text(&self) -> Option<Vec<u8>> {
@@ -360,9 +360,9 @@ pub(crate) mod chrono_types {
 mod uuid_types {
     use super::{mismatch, text_of};
     use crate::error::Result;
-    use crate::value::{FromSql, Value};
+    use crate::types::value::{FromSql, Value};
 
-    to_sql_text_as!(crate::protocol::TypeTag::Uuid; uuid::Uuid);
+    to_sql_text_as!(crate::wire::protocol::TypeTag::Uuid; uuid::Uuid);
 
     impl FromSql for uuid::Uuid {
         fn from_sql(value: &Value) -> Result<Self> {
@@ -379,9 +379,9 @@ mod decimal_types {
 
     use super::{mismatch, text_of};
     use crate::error::Result;
-    use crate::value::{FromSql, Value};
+    use crate::types::value::{FromSql, Value};
 
-    to_sql_text_as!(crate::protocol::TypeTag::Numeric; rust_decimal::Decimal);
+    to_sql_text_as!(crate::wire::protocol::TypeTag::Numeric; rust_decimal::Decimal);
 
     impl FromSql for rust_decimal::Decimal {
         fn from_sql(value: &Value) -> Result<Self> {
@@ -399,8 +399,8 @@ mod decimal_types {
 mod json_types {
     use super::{mismatch, text_of};
     use crate::error::{Error, Result};
-    use crate::protocol::TypeTag;
-    use crate::value::{FromSql, ToSql, Value};
+    use crate::types::value::{FromSql, ToSql, Value};
+    use crate::wire::protocol::TypeTag;
 
     impl ToSql for serde_json::Value {
         fn to_sql_text(&self) -> Option<Vec<u8>> {

@@ -1,10 +1,10 @@
 //! The `COPY` data formats (§12): rows to and from the text format, and the binary stream of
 //! §12.4. Pure encoding and decoding; the connections move the bytes.
 
-use crate::binary;
 use crate::error::{Error, Result};
-use crate::protocol::TypeTag;
-use crate::value::{ToSql, Value};
+use crate::types::value::{ToSql, Value};
+use crate::wire::binary;
+use crate::wire::protocol::TypeTag;
 
 /// How much row data goes into one `CopyData` frame.
 pub(crate) const CHUNK_BYTES: usize = 64 * 1024;

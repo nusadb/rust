@@ -9,8 +9,8 @@ use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::error::{Error, Result};
-use crate::protocol::TypeTag;
-use crate::value::Value;
+use crate::types::value::Value;
+use crate::wire::protocol::TypeTag;
 
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const MICROS_PER_DAY: i64 = 86_400 * MICROS_PER_SECOND;

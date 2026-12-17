@@ -16,7 +16,7 @@
 
 use crate::connection::{Connection, QueryResult, Row};
 use crate::error::{Error, Result};
-use crate::value::{ToSql, Value};
+use crate::types::value::{ToSql, Value};
 
 /// Convert common Rust values into a [`Value`] for the builders' parameter lists.
 macro_rules! value_from {

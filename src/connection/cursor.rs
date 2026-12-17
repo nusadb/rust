@@ -5,8 +5,8 @@ use std::collections::VecDeque;
 
 use crate::connection::{quote_identifier, Connection, QueryResult, Row};
 use crate::error::{Error, Result};
-use crate::protocol::{TransactionStatus, TypeTag};
-use crate::value::ToSql;
+use crate::types::value::ToSql;
+use crate::wire::protocol::{TransactionStatus, TypeTag};
 
 /// How a cursor is declared and read. From [`CursorOptions::new`] (or `default()`): no scroll
 /// clause, not held past its transaction, 2000 rows per round trip while iterating.

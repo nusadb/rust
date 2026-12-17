@@ -8,7 +8,7 @@
 //! to raw bytes.
 
 use crate::error::{Error, Result};
-use crate::protocol::TypeTag;
+use crate::wire::protocol::TypeTag;
 
 /// A decoded column value.
 ///
@@ -115,7 +115,7 @@ impl Value {
             Self::Typed { tag, .. } => tag.element(),
             _ => None,
         };
-        crate::types::split_array(text)?
+        crate::types::external::split_array(text)?
             .into_iter()
             .map(|item| match item {
                 None => Ok(Self::Null),
@@ -137,7 +137,7 @@ impl Value {
     pub(crate) fn decode_field(field: Option<Vec<u8>>, tag: TypeTag, binary: bool) -> Result<Self> {
         match field {
             None => Ok(Self::Null),
-            Some(bytes) if binary => crate::binary::decode(&bytes, tag),
+            Some(bytes) if binary => crate::wire::binary::decode(&bytes, tag),
             Some(bytes) => Self::decode(Some(bytes), tag),
         }
     }

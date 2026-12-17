@@ -2,6 +2,8 @@
 //! the `tls` feature, a rustls TLS 1.3 stream. Both implement `Read + Write`, so the framing codec is
 //! oblivious to which is in use.
 
+pub(crate) mod tls;
+
 use std::io::{Read, Result as IoResult, Write};
 use std::net::TcpStream;
 

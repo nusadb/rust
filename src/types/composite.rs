@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::protocol::TypeTag;
 use crate::sql::quote_ident;
-use crate::value::{FromSql, Value};
+use crate::types::value::{FromSql, Value};
+use crate::wire::protocol::TypeTag;
 
 /// The separator between the parts of a composite type's definition in the server's catalog.
 const DEF_SEPARATOR: char = '\u{1f}';

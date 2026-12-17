@@ -6,6 +6,9 @@
 //! The framing codec, SCRAM math, value decoding, and result assembly are shared with the sync path;
 //! only the I/O is async.
 
+#[cfg(feature = "async")]
+pub(crate) mod client;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +16,10 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
 
+use crate::connection::copy;
+use crate::connection::notice::{decode_notice, Notice, NoticeHandler, NoticeSink};
+use crate::connection::pipeline::{self, Pipeline};
+use crate::connection::pool::PoolOptions;
 use crate::connection::{
     bind_frame, check_copy_format, close_statement, copy_count, decode_error, decode_notification,
     describe_portal, execute_portal, fill_rows, param_tags, parse_frame, quote_identifier,
@@ -20,17 +27,13 @@ use crate::connection::{
     Prepared, QueryResult, ResultAccumulator, Row, StreamState, StreamStep, COPY_BINARY, COPY_TEXT,
     STATEMENT_CACHE_SIZE,
 };
-use crate::copy;
 use crate::error::{Error, Result};
-use crate::notice::{decode_notice, Notice, NoticeHandler, NoticeSink};
-use crate::pipeline::{self, Pipeline};
-use crate::pool::PoolOptions;
-use crate::protocol::{
+use crate::types::value::{ToSql, Value};
+use crate::wire::protocol::{
     self, auth, backend, frontend, Frame, Reader, TransactionStatus, TypeTag, Writer, HEADER_LEN,
     MAX_FRAME_LEN, PROTOCOL_MAGIC, PROTOCOL_MAJOR, PROTOCOL_MINOR, SCRAM_MECHANISM,
 };
-use crate::scram::Scram;
-use crate::value::{ToSql, Value};
+use crate::wire::scram::Scram;
 
 /// How many distinct SQL texts a connection counts toward the prepare threshold before it starts
 /// counting afresh.
@@ -165,9 +168,9 @@ impl AsyncConnection {
 
     /// Open a connection from an explicit [`Config`].
     pub async fn connect_config(config: &Config) -> Result<Self> {
-        let started = crate::trace::start();
+        let started = crate::connection::trace::start();
         let result = Self::connect_untraced(config).await;
-        crate::trace::connected(
+        crate::connection::trace::connected(
             &config.host,
             config.port,
             &config.database,
@@ -410,9 +413,9 @@ impl AsyncConnection {
 
     /// Run a simple (text) query with no parameters.
     pub async fn query(&mut self, sql: &str) -> Result<QueryResult> {
-        let started = crate::trace::start();
+        let started = crate::connection::trace::start();
         let result = self.query_untraced(sql).await;
-        crate::trace::finished("query", sql, started, &result);
+        crate::connection::trace::finished("query", sql, started, &result);
         result
     }
 
@@ -424,9 +427,9 @@ impl AsyncConnection {
 
     /// Run a query with positional `$1..$n` parameters (extended protocol, one-shot unnamed statement).
     pub async fn query_params(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<QueryResult> {
-        let started = crate::trace::start();
+        let started = crate::connection::trace::start();
         let result = self.query_params_untraced(sql, params).await;
-        crate::trace::finished("query_params", sql, started, &result);
+        crate::connection::trace::finished("query_params", sql, started, &result);
         result
     }
 
@@ -444,9 +447,9 @@ impl AsyncConnection {
     /// # Errors
     /// As [`Self::query_params`].
     pub async fn query_binary(&mut self, sql: &str, params: &[&dyn ToSql]) -> Result<QueryResult> {
-        let started = crate::trace::start();
+        let started = crate::connection::trace::start();
         let result = self.run_params(sql, params, true).await;
-        crate::trace::finished("query_binary", sql, started, &result);
+        crate::connection::trace::finished("query_binary", sql, started, &result);
         result
     }
 
@@ -573,9 +576,9 @@ impl AsyncConnection {
         R: AsRef<[P]>,
         P: ToSql,
     {
-        let started = crate::trace::start();
+        let started = crate::connection::trace::start();
         let result = self.execute_many_untraced(sql, rows).await;
-        crate::trace::finished("execute_many", sql, started, &result);
+        crate::connection::trace::finished("execute_many", sql, started, &result);
         result
     }
 
@@ -622,9 +625,9 @@ impl AsyncConnection {
     /// # Errors
     /// As [`Connection::run_pipeline`](crate::Connection::run_pipeline).
     pub async fn run_pipeline(&mut self, pipeline: &Pipeline) -> Result<Vec<QueryResult>> {
-        let started = crate::trace::start();
+        let started = crate::connection::trace::start();
         let result = self.run_pipeline_untraced(pipeline).await;
-        crate::trace::finished("run_pipeline", "", started, &result);
+        crate::connection::trace::finished("run_pipeline", "", started, &result);
         result
     }
 
@@ -653,9 +656,9 @@ impl AsyncConnection {
 
     /// Prepare a statement for repeated execution. Reuse it with [`Self::query_prepared`].
     pub async fn prepare(&mut self, sql: &str) -> Result<Prepared> {
-        let started = crate::trace::start();
+        let started = crate::connection::trace::start();
         let result = self.prepare_untraced(sql).await;
-        crate::trace::finished("prepare", sql, started, &result);
+        crate::connection::trace::finished("prepare", sql, started, &result);
         result
     }
 
@@ -677,9 +680,9 @@ impl AsyncConnection {
         stmt: &Prepared,
         params: &[&dyn ToSql],
     ) -> Result<QueryResult> {
-        let started = crate::trace::start();
+        let started = crate::connection::trace::start();
         let result = self.query_prepared_untraced(stmt, params).await;
-        crate::trace::finished("query_prepared", stmt.sql(), started, &result);
+        crate::connection::trace::finished("query_prepared", stmt.sql(), started, &result);
         result
     }
 
@@ -835,7 +838,7 @@ impl AsyncConnection {
     /// [`Error::TransactionRolledBack`] when a statement in it had failed, so the server rolled
     /// it back instead of committing (its work is gone); otherwise a server or I/O error.
     pub async fn commit(&mut self) -> Result<()> {
-        crate::transaction::committed(&self.query("COMMIT").await?.tag)
+        crate::connection::transaction::committed(&self.query("COMMIT").await?.tag)
     }
 
     /// Roll back the open transaction (`ROLLBACK`).
@@ -1479,8 +1482,8 @@ async fn build_async_transport(tcp: TcpStream, config: &Config) -> Result<AsyncT
     };
     #[cfg(feature = "async-tls")]
     {
-        let client_config = crate::tls::client_config(tls)?;
-        let server_name = crate::tls::server_name(&config.host)?;
+        let client_config = crate::transport::tls::client_config(tls)?;
+        let server_name = crate::transport::tls::server_name(&config.host)?;
         let connector = tokio_rustls::TlsConnector::from(client_config);
         let stream = connector
             .connect(server_name, tcp)
