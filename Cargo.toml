@@ -19,8 +19,6 @@ description = "Fast, stable native Rust driver and ORM for NusaDB (Nusa Wire Pro
 license = "Apache-2.0"
 repository = "https://github.com/nusadb/rust"
 readme = "README.md"
-# The test TLS certificate and key are for the integration tests only.
-exclude = ["tests/data"]
 keywords = ["nusadb", "database", "sql", "driver", "orm"]
 categories = ["database"]
 
@@ -79,6 +77,8 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 # Reads the keepalive settings back in a unit test.
 socket2 = { version = "0.6", features = ["all"] }
+# Makes the TLS certificates and keys the tests use, at run time (none are kept in the repository).
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 
 [lib]
 name = "nusadb"

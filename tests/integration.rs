@@ -6,6 +6,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod certs;
+
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -715,10 +717,9 @@ fn config_url_parsing() {
             .unwrap()
             .danger_accept_invalid_certs
     );
-    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
-    let ca = data.join("client-ca.pem");
-    let cert = data.join("client-cert.pem");
-    let key = data.join("client-key.pem");
+    let ca = certs::path("client-ca.pem");
+    let cert = certs::path("client-cert.pem");
+    let key = certs::path("client-key.pem");
     let files = Config::from_url(&format!(
         "nusadb://h/db?tls_ca={}&tls_cert={}&tls_key={}",
         ca.display(),
@@ -822,8 +823,7 @@ fn a_client_certificate_reaches_a_server_that_requires_one() {
         eprintln!("SKIP: nusadb-server binary not found");
         return;
     };
-    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
-    let path = |name: &str| data.join(name).to_str().unwrap().to_owned();
+    let path = |name: &str| certs::path(name).to_str().unwrap().to_owned();
     let server = Server::start_with(
         &bin,
         &[
@@ -1041,9 +1041,8 @@ fn cancel_stops_a_running_statement_over_plaintext_and_tls() {
         eprintln!("SKIP: nusadb-server binary not found; run `cargo build -p nusadb-server` first");
         return;
     };
-    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
-    let cert = data.join("localhost-cert.pem");
-    let key = data.join("localhost-key.pem");
+    let cert = certs::path("localhost-cert.pem");
+    let key = certs::path("localhost-key.pem");
     // The TLS leg needs the `tls` feature.
     for tls in [false, true] {
         if tls && !cfg!(feature = "tls") {
