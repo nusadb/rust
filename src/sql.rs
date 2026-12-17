@@ -31,8 +31,8 @@
 use std::fmt;
 
 use crate::error::{Error, Result};
-use crate::protocol::TypeTag;
-use crate::value::ToSql;
+use crate::types::value::ToSql;
+use crate::wire::protocol::TypeTag;
 
 /// A fragment of SQL text. Build it from trusted text with [`Sql::raw`], and from untrusted names
 /// and values with [`Sql::ident`], [`Sql::name`] and [`Sql::literal`]; combine fragments with
@@ -431,7 +431,7 @@ fn split_name_lenient(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::value::Value;
+    use crate::types::value::Value;
 
     #[test]
     fn identifiers_are_always_quoted_and_closed() {

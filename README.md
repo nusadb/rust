@@ -37,6 +37,7 @@ nusadb = "0.1.2"                                            # sync, plaintext (d
 | `json` | `JSON` as `serde_json::Value`, or any serde type through `nusadb::Json<T>` |
 | `decimal` | `NUMERIC` as `rust_decimal::Decimal`, and `NUMRANGE` as `Range<Decimal>` |
 | `tracing` | a `DEBUG` event per statement and connect through `tracing` |
+| `derive` | `#[derive(FromRow)]` and `nusadb::migrations!` (from the `nusadb-macros` crate) |
 
 ## Quick start
 
@@ -435,6 +436,52 @@ With the `async` feature every terminal has an `_async` twin taking an `AsyncCon
 `fetch_async`, `fetch_as_async`, `fetch_one_async`, `count_async` (and the other aggregates), and
 `run_async` on `Insert`, `Update` and `Delete`.
 
+## Typed queries, `#[derive(FromRow)]` and migrations
+
+`query_as`, `query_one_as`, `query_opt_as` and `query_scalar` run a statement and read its rows as
+any `FromRow` type: a tuple of values (one per column, in order), a struct with
+`#[derive(FromRow)]` (feature `derive`), or your own impl. They exist on `Connection` and, with
+`async`, on `AsyncConnection`.
+
+```rust
+use nusadb::FromRow;
+
+#[derive(FromRow)]
+struct User {
+    id: i64,
+    #[nusadb(rename = "full_name")]   // read another column
+    name: String,
+    email: Option<String>,             // NULL reads as None
+    #[nusadb(default)]                 // Default::default() when the result has no such column
+    score: i32,
+    #[nusadb(skip)]                    // never read
+    cache: Option<String>,
+}
+
+let users: Vec<User> = conn.query_as("SELECT * FROM users WHERE score > $1", &[&10_i32])?;
+let user: User = conn.query_one_as("SELECT * FROM users WHERE id = $1", &[&1_i64])?; // Error::RowNotFound if none
+let maybe: Option<(i64, String)> = conn.query_opt_as("SELECT id, full_name FROM users LIMIT 1", &[])?;
+let n: i64 = conn.query_scalar("SELECT count(*) FROM users", &[])?;
+```
+
+`#[nusadb(rename_all = "camelCase")]` on the struct names every column by a rule (`snake_case`,
+`camelCase`, `PascalCase`, `lowercase`, `UPPERCASE`, `SCREAMING_SNAKE_CASE`, `kebab-case`), and
+`#[nusadb(flatten)]` reads a field as a `FromRow` type of its own from the same row.
+
+Migrations are files named `<version>_<name>.sql`. `Migrator` applies the ones not yet applied, in
+order, each in its own transaction with its record in `_nusadb_migrations`, and refuses to run
+when an applied file was edited afterwards.
+
+```rust
+use nusadb::migrate::Migrator;
+
+let applied = Migrator::from_dir("migrations")?.run(&mut conn)?;  // read at run time
+let applied = nusadb::migrations!("migrations").run(&mut conn)?;  // built into the program
+```
+
+For a full ORM (models mapped to tables, typed columns, relations, `CREATE TABLE` from a
+struct), see [Bensin](bensin/README.md), in this repository.
+
 ## TLS (feature `tls`)
 
 The Nusa Wire Protocol uses **implicit** TLS 1.3 (rustls, `ring` provider): the client opens TLS
@@ -672,8 +719,17 @@ results, transactions (closure or guard, isolation levels, savepoints, two-phase
 SQLSTATE error helpers, connection pooling with timeouts and cleanup on return, a shared pipelined
 async client, statement timeouts, TCP keepalive, client certificates, `tracing` events,
 cancellation, **`COPY` FROM/TO** in text and binary (raw bytes or rows, sync **and** async), safe SQL
-composition, composite types, the ORM builders, and a full **async** API on Tokio (features
+composition, composite types, the ORM builders, typed queries with `#[derive(FromRow)]`,
+migrations, and a full **async** API on Tokio (features
 `async` / `async-tls`).
+
+## Repository layout
+
+| path | crate |
+| --- | --- |
+| `src/` | `nusadb`, the driver: `wire/` (protocol, binary values, SCRAM), `transport/` (sockets, TLS), `connection/` (the connection and what runs on it), `aio/` (async), `types/` (values and conversions) |
+| `macros/` | `nusadb-macros`: `#[derive(FromRow)]`, `migrations!`, and Bensin's `#[derive(Model)]` |
+| `bensin/` | `bensin`, the ORM on top of the driver |
 
 ## Testing
 
@@ -682,6 +738,7 @@ it they skip cleanly.
 
 ```bash
 NUSADB_SERVER_BIN=/path/to/nusadb-server cargo test --all-features
+NUSADB_SERVER_BIN=/path/to/nusadb-server cargo test -p bensin --all-features
 ```
 
 ## License

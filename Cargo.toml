@@ -4,7 +4,10 @@
 # published independently and built without the engine workspace. The empty `[workspace]` table below
 # detaches it from the parent NusaDB workspace (whose `members` are the `crates/*` engine crates), so
 # `cargo` inside this directory treats `nusadb` as its own root rather than erroring about membership.
+# Its members are the derive macros and the Bensin ORM, which are published as crates of their own;
+# the driver does not depend on Bensin.
 [workspace]
+members = ["macros", "bensin"]
 
 [package]
 name = "nusadb"
@@ -19,8 +22,6 @@ description = "Fast, stable native Rust driver and ORM for NusaDB (Nusa Wire Pro
 license = "Apache-2.0"
 repository = "https://github.com/nusadb/rust"
 readme = "README.md"
-# The test TLS certificate and key are for the integration tests only.
-exclude = ["tests/data"]
 keywords = ["nusadb", "database", "sql", "driver", "orm"]
 categories = ["database"]
 
@@ -42,6 +43,8 @@ json = ["dep:serde", "dep:serde_json"]
 decimal = ["dep:rust_decimal"]
 # A DEBUG event per statement and connect through `tracing` (target `nusadb`).
 tracing = ["dep:tracing"]
+# `#[derive(FromRow)]` for structs.
+derive = ["dep:nusadb-macros"]
 
 [dependencies]
 # SCRAM-SHA-256 (RFC 5802 / 7677): pure-Rust RustCrypto, no OpenSSL/native-tls.
@@ -70,6 +73,9 @@ serde = { version = "1", default-features = false, features = ["std"], optional 
 serde_json = { version = "1", default-features = false, features = ["std"], optional = true }
 rust_decimal = { version = "1", default-features = false, features = ["std"], optional = true }
 
+# Derive macros (feature `derive`).
+nusadb-macros = { path = "macros", version = "0.1.0", optional = true }
+
 # Diagnostics (feature `tracing`).
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
 
@@ -79,6 +85,8 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 # Reads the keepalive settings back in a unit test.
 socket2 = { version = "0.6", features = ["all"] }
+# Makes the TLS certificates and keys the tests use, at run time (none are kept in the repository).
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 
 [lib]
 name = "nusadb"

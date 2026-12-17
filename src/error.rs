@@ -47,6 +47,8 @@ pub enum Error {
         /// The results of the statements before it, in order.
         completed: Vec<crate::QueryResult>,
     },
+    /// A query that must return a row returned none.
+    RowNotFound,
 }
 
 impl fmt::Display for Error {
@@ -64,6 +66,7 @@ impl fmt::Display for Error {
             Self::Pipeline { index, source, .. } => {
                 write!(f, "statement {index} of the pipeline failed: {source}")
             }
+            Self::RowNotFound => f.write_str("the query returned no rows"),
         }
     }
 }
