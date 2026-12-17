@@ -21,6 +21,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "bensin"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "nusadb",
+ "nusadb-macros",
+ "rust_decimal",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -297,6 +310,7 @@ dependencies = [
  "base64",
  "chrono",
  "hmac",
+ "nusadb-macros",
  "pbkdf2",
  "rand 0.8.6",
  "rcgen",
@@ -313,6 +327,15 @@ dependencies = [
  "tracing",
  "uuid",
  "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "nusadb-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
 ]
 
 [[package]]

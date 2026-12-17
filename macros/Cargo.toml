@@ -1,0 +1,19 @@
+[package]
+name = "nusadb-macros"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Derive macros for the nusadb driver and the Bensin ORM."
+license = "Apache-2.0"
+repository = "https://github.com/nusadb/rust"
+readme = "README.md"
+keywords = ["nusadb", "database", "derive", "orm"]
+categories = ["database"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", default-features = false, features = ["derive", "parsing", "printing", "proc-macro", "full", "clone-impls"] }

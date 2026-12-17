@@ -1,0 +1,32 @@
+[package]
+name = "bensin"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Bensin: a typed ORM for NusaDB, on the nusadb driver."
+license = "Apache-2.0"
+repository = "https://github.com/nusadb/rust"
+readme = "README.md"
+keywords = ["nusadb", "orm", "database", "sql"]
+categories = ["database"]
+
+[features]
+default = []
+# The `_async` methods, on `nusadb::AsyncConnection`.
+async = ["nusadb/async"]
+# Column types from these crates (and the matching driver features).
+chrono = ["nusadb/chrono", "dep:chrono"]
+uuid = ["nusadb/uuid", "dep:uuid"]
+json = ["nusadb/json", "dep:serde_json"]
+decimal = ["nusadb/decimal", "dep:rust_decimal"]
+
+[dependencies]
+nusadb = { path = "..", version = "0.1.2", features = ["derive"] }
+nusadb-macros = { path = "../macros", version = "0.1.0" }
+chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
+uuid = { version = "1", default-features = false, features = ["std"], optional = true }
+serde_json = { version = "1", default-features = false, features = ["std"], optional = true }
+rust_decimal = { version = "1", default-features = false, features = ["std"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

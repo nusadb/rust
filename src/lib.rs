@@ -50,17 +50,26 @@
 #![warn(missing_docs)]
 #![warn(clippy::all)]
 
+mod error;
+
 // The wire protocol: framing, binary values and SCRAM.
 mod wire;
+
 // Sockets and TLS.
 mod transport;
+
 // The blocking connection and what runs on it: cursors, COPY, pipelines, pools, transactions.
 mod connection;
+
 // Values: the Value type, conversions, and the network, range, text and composite types.
-mod error;
 mod types;
 
+// query_as / query_one_as / query_opt_as / query_scalar, and FromRow for tuples.
+mod typed;
+
 pub mod sql;
+
+pub mod migrate;
 
 /// SQLSTATE codes the server reports.
 pub mod sqlstate;
@@ -101,6 +110,16 @@ pub use wire::protocol::{TransactionStatus, TypeTag};
 
 #[cfg(feature = "json")]
 pub use types::external::Json;
+
+/// `#[derive(FromRow)]` (feature `derive`): read a row into a struct by column name. See
+/// [`nusadb_macros::FromRow`] for the attributes.
+#[cfg(feature = "derive")]
+pub use nusadb_macros::FromRow;
+
+/// `nusadb::migrations!("dir")` (feature `derive`): the `<version>_<name>.sql` files of `dir`
+/// (relative to the crate's `Cargo.toml`), built into the program as a [`migrate::Migrator`].
+#[cfg(feature = "derive")]
+pub use nusadb_macros::migrations;
 
 /// Open a connection from a `nusadb://[user[:password]@]host[:port]/database` URL.
 ///

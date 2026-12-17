@@ -385,6 +385,18 @@ impl Row {
             .ok_or_else(|| Error::Conversion(format!("no column named {name:?}")))?;
         self.get(idx)
     }
+
+    /// The column names, in order.
+    #[must_use]
+    pub fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
+    /// The position of the column named `name`, if the row has one.
+    #[must_use]
+    pub fn index_of(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|c| c == name)
+    }
 }
 
 /// The outcome of a query: column metadata, the rows, and the server's completion tag.
