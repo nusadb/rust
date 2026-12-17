@@ -31,9 +31,18 @@ jobs:
       # the crate advertises rather than only the default (empty) feature set.
       - name: Clippy
         run: |
-          for features in "" "tls" "async" "async-tls" "chrono" "uuid" "json" "decimal" "tracing"; do
+          for features in "" "tls" "async" "async-tls" "chrono" "uuid" "json" "decimal" "tracing" "derive"; do
             echo "::group::clippy --features '${features}'"
-            cargo clippy --all-targets --no-default-features --features "${features}" -- -D warnings
+            cargo clippy -p nusadb --all-targets --no-default-features --features "${features}" -- -D warnings
+            echo "::endgroup::"
+          done
+
+      - name: Clippy (macros and Bensin)
+        run: |
+          cargo clippy -p nusadb-macros --all-targets -- -D warnings
+          for features in "" "async" "chrono,uuid,json,decimal" "async,chrono,uuid,json,decimal"; do
+            echo "::group::clippy -p bensin --features '${features}'"
+            cargo clippy -p bensin --all-targets --no-default-features --features "${features}" -- -D warnings
             echo "::endgroup::"
           done
 
@@ -55,17 +64,21 @@ jobs:
 
       - name: Build (all feature combinations)
         run: |
-          for features in "" "tls" "async" "async-tls" "chrono" "uuid" "json" "decimal" "tracing"; do
+          for features in "" "tls" "async" "async-tls" "chrono" "uuid" "json" "decimal" "tracing" "derive"; do
             echo "::group::build --features '${features}'"
-            cargo build --no-default-features --features "${features}"
+            cargo build -p nusadb --no-default-features --features "${features}"
             echo "::endgroup::"
           done
+          cargo build -p bensin --all-features
 
       # The integration tests boot a real `nusadb-server` binary. It is not present in this
       # repository, and the tests are written to skip (not fail) when they cannot find it,
       # so this runs the unit tests and confirms the integration tests at least compile.
       - name: Test
-        run: cargo test --all-features
+        run: |
+          cargo test -p nusadb --all-features
+          cargo test -p bensin --all-features
+          cargo test -p nusadb-macros
 
   package:
     runs-on: ubuntu-latest
@@ -74,5 +87,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Verify the crate packages cleanly
-        run: cargo package --allow-dirty
+      # nusadb, nusadb-macros and bensin together: each is checked against the others as they are
+      # here, so a release can publish them in order (macros, driver, Bensin).
+      - name: Verify the crates package cleanly
+        run: cargo package --workspace --allow-dirty

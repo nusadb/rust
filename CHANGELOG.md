@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+Nothing here changes the behaviour or the API of 0.1.2: every change is an addition.
+
+### Added
+
+- `query_as`, `query_one_as`, `query_opt_as` and `query_scalar` on `Connection` and
+  `AsyncConnection`: run a statement and read its rows as a `FromRow` type. `FromRow` is
+  implemented for tuples of up to 12 `FromSql` values and for `Row`.
+- Feature `derive`: `#[derive(FromRow)]` (by column name; `rename`, `rename_all`, `default`, `skip`,
+  `flatten`) and `nusadb::migrations!("dir")`, from the new `nusadb-macros` crate.
+- `nusadb::migrate`: `Migrator` applies `<version>_<name>.sql` scripts once each, in order, each in
+  its own transaction, recorded with a checksum in `_nusadb_migrations`; it refuses to run when an
+  applied script was edited.
+- `Row::columns` and `Row::index_of`.
+- `Error::RowNotFound`, for a query that must return a row and returned none.
+- The Bensin ORM, in `bensin/`, published as its own crate.
+
+### Changed
+
+- The sources are grouped into modules (`wire/`, `transport/`, `connection/`, `aio/`, `types/`).
+  Only paths inside the crate moved; the public API is the same.
+- The integration tests make their TLS certificates and keys at run time; none are kept in the
+  repository.
 ## 0.1.2
 
 ### Changes that can break a build or change behaviour
