@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.3
 
 Nothing here changes the behaviour or the API of 0.1.2: every change is an addition.
 
