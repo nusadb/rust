@@ -1,9 +1,9 @@
 [package]
 name = "nusadb-macros"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.85"
-description = "Derive macros for the nusadb driver and the Bensin ORM."
+description = "Derive macros for the nusadb driver and its Bensin ORM."
 license = "Apache-2.0"
 repository = "https://github.com/nusadb/rust"
 readme = "README.md"

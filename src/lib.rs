@@ -71,6 +71,9 @@ pub mod sql;
 
 pub mod migrate;
 
+#[cfg(feature = "bensin")]
+pub mod bensin;
+
 /// SQLSTATE codes the server reports.
 pub mod sqlstate;
 

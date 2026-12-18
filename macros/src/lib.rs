@@ -2,9 +2,10 @@
 //!
 //! - `#[derive(FromRow)]`, re-exported as `nusadb::FromRow` (feature `derive`): read a result row
 //!   into a struct.
-//! - `#[derive(Model)]`, re-exported as `bensin::Model`: map a struct to a table.
+//! - `#[derive(Model)]`, re-exported as `nusadb::bensin::Model` (feature `bensin`): map a struct
+//!   to a table.
 //!
-//! Use them through those crates; the generated code names `::nusadb` and `::bensin`.
+//! Use them through `nusadb`; the generated code names `::nusadb`.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
@@ -45,7 +46,7 @@ pub fn derive_from_row(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Map a struct to a table for the Bensin ORM. See the `bensin` crate for the attributes.
+/// Map a struct to a table for the Bensin ORM. See `nusadb::bensin` for the attributes.
 #[proc_macro_derive(Model, attributes(bensin))]
 pub fn derive_model(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -397,8 +398,8 @@ fn model(input: &DeriveInput) -> syn::Result<TokenStream2> {
         .table
         .clone()
         .unwrap_or_else(|| apply_case(&name.to_string(), Some("snake_case")));
-    let b = quote!(::bensin);
-    let n = quote!(::bensin::__private::nusadb);
+    let b = quote!(::nusadb::bensin);
+    let n = quote!(::nusadb);
 
     let mut key: Option<(syn::Ident, Type, String)> = None;
     let mut row_inits = Vec::new();
