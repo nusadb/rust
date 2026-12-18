@@ -18,11 +18,11 @@ it decodes all 27 wire value types, from text or binary results.
 
 ```toml
 [dependencies]
-nusadb = "0.1.3"                                            # sync, plaintext (default)
-# nusadb = { version = "0.1.3", features = ["tls"] }        # + sync TLS
-# nusadb = { version = "0.1.3", features = ["async"] }      # + Tokio async API
-# nusadb = { version = "0.1.3", features = ["async-tls"] }  # + async over TLS
-# nusadb = { version = "0.1.3", features = ["derive"] }     # + #[derive(FromRow)], migrations!
+nusadb = "0.1.4"                                            # sync, plaintext (default)
+# nusadb = { version = "0.1.4", features = ["tls"] }        # + sync TLS
+# nusadb = { version = "0.1.4", features = ["async"] }      # + Tokio async API
+# nusadb = { version = "0.1.4", features = ["async-tls"] }  # + async over TLS
+# nusadb = { version = "0.1.4", features = ["derive"] }     # + #[derive(FromRow)], migrations!
 ```
 
 ### Features
