@@ -1,9 +1,9 @@
 //! Loading the children of many parents at once.
 
-use nusadb::{Connection, Result};
+use crate::{Connection, Result};
 
-use crate::expr::{Expr, Fragment};
-use crate::{Column, Model, Query};
+use crate::bensin::expr::{Expr, Fragment};
+use crate::bensin::{Column, Model, Query};
 
 /// `fk IN (key, key, …)` over the parents' keys (callers pass at least one parent).
 fn children_query<P: Model, C: Model, T>(parents: &[P], fk: Column<C, T>) -> Query<C> {
@@ -47,7 +47,7 @@ fn group<P: Model, C: Model, T>(
 ///
 /// ```ignore
 /// let teams = Team::find().all(&mut conn)?;
-/// for (team, players) in bensin::load_children(teams, Player::TEAM_ID, None, &mut conn)? {
+/// for (team, players) in nusadb::bensin::load_children(teams, Player::TEAM_ID, None, &mut conn)? {
 ///     println!("{}: {}", team.name, players.len());
 /// }
 /// ```
@@ -57,7 +57,7 @@ fn group<P: Model, C: Model, T>(
 pub fn load_children<P: Model, C: Model, T>(
     parents: Vec<P>,
     fk: Column<C, T>,
-    order: Option<crate::Order>,
+    order: Option<crate::bensin::Order>,
     conn: &mut Connection,
 ) -> Result<Vec<(P, Vec<C>)>> {
     if parents.is_empty() {
@@ -79,8 +79,8 @@ pub fn load_children<P: Model, C: Model, T>(
 pub async fn load_children_async<P: Model, C: Model, T>(
     parents: Vec<P>,
     fk: Column<C, T>,
-    order: Option<crate::Order>,
-    conn: &mut nusadb::AsyncConnection,
+    order: Option<crate::bensin::Order>,
+    conn: &mut crate::AsyncConnection,
 ) -> Result<Vec<(P, Vec<C>)>> {
     if parents.is_empty() {
         return Ok(Vec::new());

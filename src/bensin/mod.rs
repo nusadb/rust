@@ -1,6 +1,5 @@
-//! # Bensin: a typed ORM for NusaDB
-//!
-//! Bensin maps Rust structs to NusaDB tables on top of the [`nusadb`] driver. A struct with
+//! Bensin, the typed ORM (feature `bensin`): Rust structs mapped to NusaDB tables, on this driver.
+//! A struct with
 //! `#[derive(Model)]` gets:
 //!
 //! - typed column constants (`User::EMAIL`), so a filter on the wrong type does not compile;
@@ -12,12 +11,12 @@
 //!   parents, not one per parent);
 //! - schema: [`Model::create_table`] and [`Model::drop_table`] from the struct;
 //! - with the `async` feature, every call again with an `_async` suffix on
-//!   [`nusadb::AsyncConnection`].
+//!   [`AsyncConnection`](crate::AsyncConnection).
 //!
 //! Every value is sent as a `$n` parameter, never pasted into the SQL.
 //!
 //! ```no_run
-//! use bensin::{Model, prelude::*};
+//! use nusadb::bensin::{Model, prelude::*};
 //!
 //! #[derive(Model, Debug, Clone)]
 //! #[bensin(table = "users")]
@@ -49,7 +48,7 @@
 //! ## Attributes
 //!
 //! On the struct: `#[bensin(table = "name")]` (default: the struct name in snake_case) and
-//! `#[bensin(rename_all = "snake_case")]` (the rules `nusadb::FromRow` takes).
+//! `#[bensin(rename_all = "snake_case")]` (the rules [`FromRow`](crate::FromRow) takes).
 //!
 //! On a field:
 //! - `primary_key`: the key column; exactly one field has it.
@@ -61,9 +60,6 @@
 //!   [`SqlType`] gives the field's Rust type.
 //! - `default`: read `Default::default()` when a result has no such column.
 //! - `skip`: not a column; always `Default::default()`.
-
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
 
 mod expr;
 mod model;
@@ -81,19 +77,14 @@ pub use relation::load_children;
 pub use relation::load_children_async;
 pub use schema::SqlType;
 
-/// `#[derive(Model)]`: map a struct to a table. See the crate documentation for the attributes.
+/// `#[derive(Model)]`: map a struct to a table. See the [module documentation](self) for the
+/// attributes.
 pub use nusadb_macros::Model;
 
-/// What a model file usually needs: `use bensin::prelude::*;`.
+/// What a model file usually needs: `use nusadb::bensin::prelude::*;`.
 pub mod prelude {
     #[cfg(feature = "async")]
-    pub use crate::ModelAsync;
-    pub use crate::{Column, Expr, Model, Order, Query};
-    pub use nusadb::{Connection, Error, FromRow, Result, Value};
-}
-
-/// For the derive's generated code only; not a stable API.
-#[doc(hidden)]
-pub mod __private {
-    pub use nusadb;
+    pub use crate::bensin::ModelAsync;
+    pub use crate::bensin::{Column, Expr, Model, Order, Query};
+    pub use crate::{Connection, Error, FromRow, Result, Value};
 }

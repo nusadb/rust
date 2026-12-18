@@ -1,8 +1,8 @@
 //! `CREATE TABLE` from a model.
 
-use nusadb::orm::{quote_ident, quote_name};
+use crate::orm::{quote_ident, quote_name};
 
-use crate::Model;
+use crate::bensin::Model;
 
 /// The SQL type a Rust type is stored as, for `CREATE TABLE`. A field can name another with
 /// `#[bensin(sql_type = "…")]`.

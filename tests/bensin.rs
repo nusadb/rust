@@ -1,12 +1,12 @@
 //! Bensin against a real server.
 
+#![cfg(feature = "bensin")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[path = "../../tests/common/mod.rs"]
 mod common;
 
-use bensin::{load_children, Expr, Model};
 use common::Server;
+use nusadb::bensin::{load_children, Expr, Model};
 use nusadb::{Connection, Error, Value};
 
 #[derive(Model, Debug, Clone, PartialEq)]
@@ -418,7 +418,7 @@ fn upsert_and_transactions() {
 #[cfg(feature = "async")]
 #[tokio::test]
 async fn async_calls() {
-    use bensin::ModelAsync;
+    use nusadb::bensin::ModelAsync;
 
     let Some(server) = Server::start() else {
         return;
@@ -459,9 +459,10 @@ async fn async_calls() {
         .unwrap()
         .unwrap();
     assert_eq!(team, red);
-    let loaded = bensin::load_children_async(vec![red.clone()], Player::TEAM_ID, None, &mut conn)
-        .await
-        .unwrap();
+    let loaded =
+        nusadb::bensin::load_children_async(vec![red.clone()], Player::TEAM_ID, None, &mut conn)
+            .await
+            .unwrap();
     assert_eq!(loaded[0].1.len(), 2);
     assert_eq!(
         Player::find()

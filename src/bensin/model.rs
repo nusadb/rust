@@ -1,11 +1,11 @@
 //! The [`Model`] trait: one struct, one table.
 
-use nusadb::orm::{quote_ident, quote_name};
-use nusadb::{Connection, Error, FromRow, Result, Value};
+use crate::orm::{quote_ident, quote_name};
+use crate::{Connection, Error, FromRow, Result, Value};
 
-use crate::expr::{Expr, Fragment};
-use crate::query::{rows, run, Query};
-use crate::Column;
+use crate::bensin::expr::{Expr, Fragment};
+use crate::bensin::query::{rows, run, Query};
+use crate::bensin::Column;
 
 /// A column as `#[derive(Model)]` describes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +123,7 @@ pub trait Model: FromRow + Sized {
     /// The `CREATE TABLE` statement for this model.
     #[must_use]
     fn create_table_sql() -> String {
-        crate::schema::create_table_sql::<Self>()
+        crate::bensin::schema::create_table_sql::<Self>()
     }
 
     /// Create the table.
@@ -150,7 +150,7 @@ pub trait ModelAsync: Model + Send + Sync {
     /// Async [`Model::find_by_key`].
     fn find_by_key_async(
         key: impl Into<Value>,
-        conn: &mut nusadb::AsyncConnection,
+        conn: &mut crate::AsyncConnection,
     ) -> impl std::future::Future<Output = Result<Option<Self>>> + Send {
         let q = by_key::<Self>(key.into());
         async move { q.first_async(conn).await }
@@ -159,22 +159,22 @@ pub trait ModelAsync: Model + Send + Sync {
     /// Async [`Model::insert`].
     fn insert_async(
         &self,
-        conn: &mut nusadb::AsyncConnection,
+        conn: &mut crate::AsyncConnection,
     ) -> impl std::future::Future<Output = Result<Self>> + Send {
         let sql = insert_sql(std::slice::from_ref(self));
-        async move { one_row(crate::query::run_async(conn, &sql?).await?) }
+        async move { one_row(crate::bensin::query::run_async(conn, &sql?).await?) }
     }
 
     /// Async [`Model::insert_many`].
     fn insert_many_async(
         items: &[Self],
-        conn: &mut nusadb::AsyncConnection,
+        conn: &mut crate::AsyncConnection,
     ) -> impl std::future::Future<Output = Result<Vec<Self>>> + Send {
         let sql = (!items.is_empty()).then(|| insert_sql(items));
         async move {
             match sql {
                 None => Ok(Vec::new()),
-                Some(sql) => rows(&crate::query::run_async(conn, &sql?).await?),
+                Some(sql) => rows(&crate::bensin::query::run_async(conn, &sql?).await?),
             }
         }
     }
@@ -182,25 +182,25 @@ pub trait ModelAsync: Model + Send + Sync {
     /// Async [`Model::update`].
     fn update_async(
         &self,
-        conn: &mut nusadb::AsyncConnection,
+        conn: &mut crate::AsyncConnection,
     ) -> impl std::future::Future<Output = Result<Self>> + Send {
         let sql = update_sql(self);
-        async move { one_row(crate::query::run_async(conn, &sql?).await?) }
+        async move { one_row(crate::bensin::query::run_async(conn, &sql?).await?) }
     }
 
     /// Async [`Model::upsert`].
     fn upsert_async(
         &self,
-        conn: &mut nusadb::AsyncConnection,
+        conn: &mut crate::AsyncConnection,
     ) -> impl std::future::Future<Output = Result<Self>> + Send {
         let sql = upsert_sql(self);
-        async move { one_row(crate::query::run_async(conn, &sql).await?) }
+        async move { one_row(crate::bensin::query::run_async(conn, &sql).await?) }
     }
 
     /// Async [`Model::delete`].
     fn delete_async(
         &self,
-        conn: &mut nusadb::AsyncConnection,
+        conn: &mut crate::AsyncConnection,
     ) -> impl std::future::Future<Output = Result<bool>> + Send {
         let q = by_key::<Self>(self.key());
         async move { Ok(q.delete_async(conn).await? > 0) }
@@ -210,7 +210,7 @@ pub trait ModelAsync: Model + Send + Sync {
     fn parent_async<P: Model + Send, T>(
         &self,
         fk: Column<Self, T>,
-        conn: &mut nusadb::AsyncConnection,
+        conn: &mut crate::AsyncConnection,
     ) -> impl std::future::Future<Output = Result<Option<P>>> + Send {
         let q = parent_query::<Self, P, T>(self, fk);
         async move {
@@ -223,7 +223,7 @@ pub trait ModelAsync: Model + Send + Sync {
 
     /// Async [`Model::create_table`].
     fn create_table_async(
-        conn: &mut nusadb::AsyncConnection,
+        conn: &mut crate::AsyncConnection,
     ) -> impl std::future::Future<Output = Result<()>> + Send {
         let sql = Self::create_table_sql();
         async move { conn.execute(&sql).await.map(|_| ()) }
@@ -231,7 +231,7 @@ pub trait ModelAsync: Model + Send + Sync {
 
     /// Async [`Model::drop_table`].
     fn drop_table_async(
-        conn: &mut nusadb::AsyncConnection,
+        conn: &mut crate::AsyncConnection,
     ) -> impl std::future::Future<Output = Result<()>> + Send {
         let sql = format!("DROP TABLE IF EXISTS {}", quote_name(Self::TABLE));
         async move { conn.execute(&sql).await.map(|_| ()) }
@@ -268,7 +268,7 @@ fn parent_query<C: Model, P: Model, T>(child: &C, fk: Column<C, T>) -> Option<Qu
     (value != Value::Null).then(|| by_key::<P>(value))
 }
 
-fn one_row<M: Model>(result: nusadb::QueryResult) -> Result<M> {
+fn one_row<M: Model>(result: crate::QueryResult) -> Result<M> {
     result
         .rows
         .first()

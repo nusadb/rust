@@ -2,10 +2,10 @@
 
 use std::marker::PhantomData;
 
-use nusadb::orm::{quote_ident, quote_name};
-use nusadb::Value;
+use crate::orm::{quote_ident, quote_name};
+use crate::Value;
 
-use crate::Model;
+use crate::bensin::Model;
 
 /// One piece of SQL: literal text, or a value bound as a `$n` parameter.
 #[derive(Debug, Clone, PartialEq)]
@@ -275,11 +275,11 @@ impl Expr {
     /// typed columns do not cover. `?` is the only marker; write the SQL without other `?`s.
     ///
     /// # Errors
-    /// [`nusadb::Error::Usage`] when the number of `?`s and of `params` differ.
-    pub fn raw(sql: &str, params: Vec<Value>) -> nusadb::Result<Self> {
+    /// [`Error::Usage`](crate::Error::Usage) when the number of `?`s and of `params` differ.
+    pub fn raw(sql: &str, params: Vec<Value>) -> crate::Result<Self> {
         let pieces: Vec<&str> = sql.split('?').collect();
         if pieces.len() - 1 != params.len() {
-            return Err(nusadb::Error::Usage(format!(
+            return Err(crate::Error::Usage(format!(
                 "Expr::raw: {} markers for {} parameters",
                 pieces.len() - 1,
                 params.len()

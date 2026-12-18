@@ -4,10 +4,9 @@
 # published independently and built without the engine workspace. The empty `[workspace]` table below
 # detaches it from the parent NusaDB workspace (whose `members` are the `crates/*` engine crates), so
 # `cargo` inside this directory treats `nusadb` as its own root rather than erroring about membership.
-# Its members are the derive macros and the Bensin ORM, which are published as crates of their own;
-# the driver does not depend on Bensin.
+# Its one member is the derive macros crate, which must be a crate of its own.
 [workspace]
-members = ["macros", "bensin"]
+members = ["macros"]
 
 [package]
 name = "nusadb"
@@ -45,6 +44,8 @@ decimal = ["dep:rust_decimal"]
 tracing = ["dep:tracing"]
 # `#[derive(FromRow)]` for structs.
 derive = ["dep:nusadb-macros"]
+# The Bensin ORM (`nusadb::bensin`): models mapped to tables, typed columns, relations.
+bensin = ["derive"]
 
 [dependencies]
 # SCRAM-SHA-256 (RFC 5802 / 7677): pure-Rust RustCrypto, no OpenSSL/native-tls.
@@ -74,7 +75,7 @@ serde_json = { version = "1", default-features = false, features = ["std"], opti
 rust_decimal = { version = "1", default-features = false, features = ["std"], optional = true }
 
 # Derive macros (feature `derive`).
-nusadb-macros = { path = "macros", version = "0.1.0", optional = true }
+nusadb-macros = { path = "macros", version = "0.1.1", optional = true }
 
 # Diagnostics (feature `tracing`).
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }

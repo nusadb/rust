@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- The Bensin ORM is part of the driver, as `nusadb::bensin` behind the new feature `bensin`:
+  `nusadb = { version = "…", features = ["bensin"] }` is all it takes. It replaces the separate
+  `bensin` crate (0.1.0), which gets no further releases; code moves from `bensin::` to
+  `nusadb::bensin::` and works the same.
+- `nusadb-macros` 0.1.1: `#[derive(Model)]` generates code for `nusadb::bensin`.
+
 ## 0.1.3
 
 Nothing here changes the behaviour or the API of 0.1.2: every change is an addition.

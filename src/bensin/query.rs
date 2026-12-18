@@ -2,11 +2,11 @@
 
 use std::marker::PhantomData;
 
-use nusadb::orm::{quote_ident, quote_name};
-use nusadb::{Connection, Error, QueryResult, Result, ToSql, Value};
+use crate::orm::{quote_ident, quote_name};
+use crate::{Connection, Error, QueryResult, Result, ToSql, Value};
 
-use crate::expr::{Expr, Fragment, Order};
-use crate::{Column, Model};
+use crate::bensin::expr::{Expr, Fragment, Order};
+use crate::bensin::{Column, Model};
 
 /// Run a rendered statement on a connection.
 pub(crate) fn run(conn: &mut Connection, f: &Fragment) -> Result<QueryResult> {
@@ -18,7 +18,7 @@ pub(crate) fn run(conn: &mut Connection, f: &Fragment) -> Result<QueryResult> {
 /// Async [`run`].
 #[cfg(feature = "async")]
 pub(crate) async fn run_async(
-    conn: &mut nusadb::AsyncConnection,
+    conn: &mut crate::AsyncConnection,
     f: &Fragment,
 ) -> Result<QueryResult> {
     let (sql, params) = f.render();
@@ -307,7 +307,7 @@ impl<M: Model> Query<M> {
     ///
     /// # Errors
     /// As [`Query::all`].
-    pub async fn all_async(&self, conn: &mut nusadb::AsyncConnection) -> Result<Vec<M>> {
+    pub async fn all_async(&self, conn: &mut crate::AsyncConnection) -> Result<Vec<M>> {
         rows(&run_async(conn, &self.select()).await?)
     }
 
@@ -315,7 +315,7 @@ impl<M: Model> Query<M> {
     ///
     /// # Errors
     /// As [`Query::first`].
-    pub async fn first_async(&self, conn: &mut nusadb::AsyncConnection) -> Result<Option<M>> {
+    pub async fn first_async(&self, conn: &mut crate::AsyncConnection) -> Result<Option<M>> {
         let q = self.clone().limit(1);
         Ok(rows(&run_async(conn, &q.select()).await?)?
             .into_iter()
@@ -326,7 +326,7 @@ impl<M: Model> Query<M> {
     ///
     /// # Errors
     /// As [`Query::one`].
-    pub async fn one_async(&self, conn: &mut nusadb::AsyncConnection) -> Result<M> {
+    pub async fn one_async(&self, conn: &mut crate::AsyncConnection) -> Result<M> {
         self.first_async(conn).await?.ok_or(Error::RowNotFound)
     }
 
@@ -334,7 +334,7 @@ impl<M: Model> Query<M> {
     ///
     /// # Errors
     /// As [`Query::count`].
-    pub async fn count_async(&self, conn: &mut nusadb::AsyncConnection) -> Result<i64> {
+    pub async fn count_async(&self, conn: &mut crate::AsyncConnection) -> Result<i64> {
         run_async(conn, &self.count_sql())
             .await?
             .rows
@@ -347,7 +347,7 @@ impl<M: Model> Query<M> {
     ///
     /// # Errors
     /// As [`Query::exists`].
-    pub async fn exists_async(&self, conn: &mut nusadb::AsyncConnection) -> Result<bool> {
+    pub async fn exists_async(&self, conn: &mut crate::AsyncConnection) -> Result<bool> {
         Ok(!run_async(conn, &self.first_key_sql())
             .await?
             .rows
@@ -358,7 +358,7 @@ impl<M: Model> Query<M> {
     ///
     /// # Errors
     /// As [`Query::delete`].
-    pub async fn delete_async(&self, conn: &mut nusadb::AsyncConnection) -> Result<u64> {
+    pub async fn delete_async(&self, conn: &mut crate::AsyncConnection) -> Result<u64> {
         Ok(run_async(conn, &self.delete_sql()?).await?.affected())
     }
 }
@@ -436,7 +436,7 @@ impl<M: Model> UpdateQuery<M> {
     /// # Errors
     /// As [`UpdateQuery::run`].
     #[cfg(feature = "async")]
-    pub async fn run_async(&self, conn: &mut nusadb::AsyncConnection) -> Result<u64> {
+    pub async fn run_async(&self, conn: &mut crate::AsyncConnection) -> Result<u64> {
         Ok(run_async(conn, &self.sql()?).await?.affected())
     }
 }

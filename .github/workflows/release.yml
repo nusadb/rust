@@ -1,11 +1,10 @@
 name: Release
 
-# Publishes to crates.io.
+# Publishes the nusadb driver to crates.io.
 #
-#   git tag v0.1.0 && git push origin v0.1.0               # the nusadb driver (and nusadb-macros)
-#   git tag bensin-v0.1.0 && git push origin bensin-v0.1.0 # the Bensin ORM
+#   git tag v0.1.0 && git push origin v0.1.0
 #
-# A driver tag publishes nusadb-macros first when its version is not on crates.io yet, since the
+# It publishes nusadb-macros first when its version is not on crates.io yet, since the
 # driver's `derive` feature depends on it.
 #
 # Requires the CARGO_REGISTRY_TOKEN secret (a crates.io API token with publish-new +
@@ -18,7 +17,6 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
-      - 'bensin-v[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
   contents: read
@@ -40,33 +38,28 @@ jobs:
 
       - name: Verify the crate version matches the tag
         run: |
-          case "$GITHUB_REF_NAME" in
-            bensin-v*) name=bensin; tag="${GITHUB_REF_NAME#bensin-v}" ;;
-            *) name=nusadb; tag="${GITHUB_REF_NAME#v}" ;;
-          esac
+          name=nusadb
+          tag="${GITHUB_REF_NAME#v}"
           crate="$(cargo metadata --no-deps --format-version 1 | jq -r --arg n "$name" '.packages[] | select(.name == $n) | .version')"
           if [ "$tag" != "$crate" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match $name version $crate"
             exit 1
           fi
-          echo "CRATE=$name" >> "$GITHUB_ENV"
           echo "releasing $name@$crate"
 
       - name: Format and clippy
         run: |
           cargo fmt --all --check
-          for features in "" "tls" "async" "async-tls" "chrono" "uuid" "json" "decimal" "tracing" "derive"; do
+          for features in "" "tls" "async" "async-tls" "chrono" "uuid" "json" "decimal" "tracing" "derive" "bensin" "bensin,async,chrono,uuid,json,decimal"; do
             cargo clippy -p nusadb --all-targets --no-default-features --features "${features}" -- -D warnings
           done
           cargo clippy -p nusadb-macros --all-targets -- -D warnings
-          cargo clippy -p bensin --all-targets --all-features -- -D warnings
 
       # Gate the release on what is verifiable without a live server: the integration tests
       # skip when they cannot find a `nusadb-server` binary, which this repo does not ship.
       - name: Test
         run: |
           cargo test -p nusadb --all-features
-          cargo test -p bensin --all-features
 
       - name: Package
         run: cargo package --workspace
@@ -82,15 +75,13 @@ jobs:
           version_of() {
             cargo metadata --no-deps --format-version 1 | jq -r --arg n "$1" '.packages[] | select(.name == $n) | .version'
           }
-          if [ "$CRATE" = nusadb ]; then
-            macros="$(version_of nusadb-macros)"
-            if published nusadb-macros "$macros"; then
-              echo "nusadb-macros $macros is published already"
-            else
-              cargo publish -p nusadb-macros
-            fi
+          macros="$(version_of nusadb-macros)"
+          if published nusadb-macros "$macros"; then
+            echo "nusadb-macros $macros is published already"
+          else
+            cargo publish -p nusadb-macros
           fi
-          cargo publish -p "$CRATE"
+          cargo publish -p nusadb
 
   github-release:
     needs: publish
@@ -104,10 +95,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         # The notes are this version's section of CHANGELOG.md.
         run: |
-          case "$GITHUB_REF_NAME" in
-            bensin-v*) version="${GITHUB_REF_NAME#bensin-v}"; changelog=bensin/CHANGELOG.md ;;
-            *) version="${GITHUB_REF_NAME#v}"; changelog=CHANGELOG.md ;;
-          esac
+          version="${GITHUB_REF_NAME#v}"
+          changelog=CHANGELOG.md
           awk -v v="$version" '$0 == "## " v {on=1; next} /^## / {on=0} on' "$changelog" > notes.md
           if [ ! -s notes.md ]; then
             echo "::error::$changelog has no section for $version"
