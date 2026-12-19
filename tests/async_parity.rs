@@ -196,6 +196,70 @@ async fn async_batches_and_pipelines() {
 }
 
 #[tokio::test]
+async fn async_execute_many_runs_again_after_a_write_conflict() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let mut conn = connect(&server).await;
+    let update = "UPDATE hot SET n = n + 10 WHERE id = $1";
+    let values =
+        |rows: Vec<nusadb::Row>| -> Vec<i64> { rows.iter().map(|r| r.get(0).unwrap()).collect() };
+    for in_transaction in [false, true] {
+        conn.execute("DROP TABLE IF EXISTS hot").await.unwrap();
+        conn.execute("CREATE TABLE hot (id INT PRIMARY KEY, n INT)")
+            .await
+            .unwrap();
+        conn.execute("INSERT INTO hot VALUES (0, 0), (1, 0), (2, 0)")
+            .await
+            .unwrap();
+        // A second connection holds row 1 and commits after 30 ms: the batch hits a write
+        // conflict at once.
+        let mut holder = connect(&server).await;
+        holder.begin().await.unwrap();
+        holder
+            .execute("UPDATE hot SET n = n + 1 WHERE id = 1")
+            .await
+            .unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            holder.commit().await.unwrap();
+        });
+        if in_transaction {
+            // Inside the caller's transaction the conflict is the caller's to retry.
+            conn.begin().await.unwrap();
+            let err = conn
+                .execute_many(update, [[0_i64], [1], [2]])
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Some("40001"));
+            conn.rollback().await.unwrap();
+            release.await.unwrap();
+            let rows = conn
+                .query("SELECT n FROM hot ORDER BY id")
+                .await
+                .unwrap()
+                .rows;
+            assert_eq!(values(rows), [0, 1, 0]);
+        } else {
+            let count = conn
+                .execute_many(update, [[0_i64], [1], [2]])
+                .await
+                .unwrap();
+            release.await.unwrap();
+            assert_eq!(count, 3);
+            assert!(!conn.in_transaction());
+            let rows = conn
+                .query("SELECT n FROM hot ORDER BY id")
+                .await
+                .unwrap()
+                .rows;
+            // 11: the batch ran again after the holder's commit.
+            assert_eq!(values(rows), [10, 11, 10]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn async_cursors() {
     let Some(server) = Server::start() else {
         return;

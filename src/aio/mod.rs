@@ -568,7 +568,7 @@ impl AsyncConnection {
     /// [`Connection::execute_many`](crate::Connection::execute_many) on an async connection:
     /// `sql` once per row of parameters, pipelined, returning the affected-row total. Outside a
     /// transaction the call is one transaction: when it returns an error, none of its rows is
-    /// applied.
+    /// applied, and when it loses a write conflict it runs again as the sync call does.
     ///
     /// # Errors
     /// As [`Connection::execute_many`](crate::Connection::execute_many).
@@ -591,29 +591,56 @@ impl AsyncConnection {
         P: ToSql,
     {
         // Outside a transaction the call brings its own, opened and committed with its first and
-        // last chunks (see the sync twin).
+        // last chunks, and runs again when it loses a write conflict (see the sync twin).
         let own = self.txn_status == TransactionStatus::Idle;
+        let mut chunks = pipeline::BatchChunks::new(rows.into_iter(), own);
+        let mut retries = 0;
+        loop {
+            match self.execute_many_once(sql, &mut chunks, own).await {
+                Err(e)
+                    if own
+                        && retries < pipeline::BATCH_RETRIES
+                        && pipeline::retryable(&e)
+                        && chunks.replayable()
+                        && self.txn_status == TransactionStatus::Idle
+                        && !self.broken =>
+                {
+                    retries += 1;
+                    tokio::time::sleep(pipeline::retry_pause(retries)).await;
+                }
+                done => return done,
+            }
+        }
+    }
+
+    /// One attempt of an `execute_many`: every chunk from the first, inside `BEGIN` and `COMMIT`
+    /// when `own`. Each chunk is rendered before any await, so the rows need not be `Send`.
+    async fn execute_many_once<I, R, P>(
+        &mut self,
+        sql: &str,
+        chunks: &mut pipeline::BatchChunks<I, P>,
+        own: bool,
+    ) -> Result<u64>
+    where
+        I: Iterator<Item = R>,
+        R: AsRef<[P]>,
+        P: ToSql,
+    {
         let mut begun = false;
-        let mut rows = rows.into_iter();
         let mut total = 0;
-        // Rendered before any await, so the rows need not be `Send`.
-        let mut next = pipeline::next_batch_chunk(&mut rows);
-        while let Some(chunk) = next.take() {
-            let pipeline::BatchChunk {
-                rows: encoded,
-                failure,
-            } = chunk;
+        let mut i = 0;
+        while chunks.has(i) {
+            let failure = chunks.get(i).failure.take();
             let failure = match (own, failure) {
                 // The call fails whatever the server says: send nothing more of it.
                 (true, Some(failure)) => return Err(self.end_own_batch(begun, failure).await),
                 (_, failure) => failure,
             };
             // The next chunk is rendered first, so the last one is known when it is sent.
-            if failure.is_none() {
-                next = pipeline::next_batch_chunk(&mut rows);
-            }
+            let last = failure.is_some() || !chunks.has(i + 1);
+            chunks.sending(i);
             let frames =
-                pipeline::batch_frames(sql, &encoded, own && !begun, own && next.is_none());
+                pipeline::batch_frames(sql, &chunks.get(i).rows, own && !begun, own && last);
             begun |= own;
             let mut reader = pipeline::BatchReader::default();
             self.send(&frames).await?;
@@ -632,6 +659,7 @@ impl AsyncConnection {
             if let Some(error) = reader.failure.or(failure) {
                 return Err(self.end_own_batch(begun, error).await);
             }
+            i += 1;
         }
         Ok(total)
     }

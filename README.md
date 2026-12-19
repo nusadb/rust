@@ -193,6 +193,14 @@ and is returned. Outside a transaction the call is one transaction of its own: w
 of its rows is applied, on every server version. Its `BEGIN` and `COMMIT` go out with the first and
 last batch of rows, so this costs no extra round trip. Inside a transaction the call is part of it.
 
+When that transaction of its own loses a write conflict or a deadlock (SQLSTATE `40001` or `40P01`),
+the call runs again from its first row, as the server does for a single statement outside a
+transaction: up to 50 more attempts, each after a short random pause (below 0.2 ms at first,
+doubling, at most 5 ms). The rows are read once, so the driver keeps them to send again, up to
+8 MiB of rendered parameters; a larger batch is not retried. Any other error, a broken connection
+or a call inside your transaction is not retried either; there the conflict is yours to retry, with
+the whole transaction. The count returned is that of the attempt that went through.
+
 ```rust
 let rows: Vec<[&dyn nusadb::ToSql; 2]> = vec![[&1_i64, &"ann"], [&2_i64, &"bob"]];
 let inserted = conn.execute_many("INSERT INTO users VALUES ($1, $2)", &rows)?;

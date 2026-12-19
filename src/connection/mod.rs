@@ -1111,6 +1111,14 @@ impl Connection {
     /// leaves it failed, as any failed statement does. To keep each row that succeeds, run one
     /// statement per row instead.
     ///
+    /// When that transaction of its own loses a write conflict or a deadlock (SQLSTATE `40001` or
+    /// `40P01`) and is rolled back on a usable connection, the call runs again from its first row,
+    /// as the server does for a single statement outside a transaction: up to 50 more attempts,
+    /// each after a random pause below 0.2 ms doubled per attempt and capped at 5 ms. The rows are
+    /// read once, so the call keeps them to send again; a batch whose rendered parameters pass
+    /// 8 MiB is not kept, and so not retried. The count returned is that of the attempt that went
+    /// through. Nothing is retried inside a transaction of yours.
+    ///
     /// ```no_run
     /// # fn demo(conn: &mut nusadb::Connection) -> nusadb::Result<()> {
     /// let rows: Vec<[&dyn nusadb::ToSql; 2]> = vec![[&1_i64, &"ann"], [&2_i64, &"bob"]];
@@ -1141,28 +1149,56 @@ impl Connection {
     {
         // Outside a transaction the call brings its own, so that it is all or nothing whatever the
         // server version (from 0.1.0-beta.25 on, the server alone would take back only the failing
-        // chunk).
+        // chunk). When that transaction loses a write conflict, the whole call runs again.
         let own = self.txn_status == TransactionStatus::Idle;
+        let mut chunks = pipeline::BatchChunks::new(rows.into_iter(), own);
+        let mut retries = 0;
+        loop {
+            match self.execute_many_once(sql, &mut chunks, own) {
+                Err(e)
+                    if own
+                        && retries < pipeline::BATCH_RETRIES
+                        && pipeline::retryable(&e)
+                        && chunks.replayable()
+                        && self.txn_status == TransactionStatus::Idle
+                        && !self.broken =>
+                {
+                    retries += 1;
+                    std::thread::sleep(pipeline::retry_pause(retries));
+                }
+                done => return done,
+            }
+        }
+    }
+
+    /// One attempt of an `execute_many`: every chunk from the first, inside `BEGIN` and `COMMIT`
+    /// when `own`.
+    fn execute_many_once<I, R, P>(
+        &mut self,
+        sql: &str,
+        chunks: &mut pipeline::BatchChunks<I, P>,
+        own: bool,
+    ) -> Result<u64>
+    where
+        I: Iterator<Item = R>,
+        R: AsRef<[P]>,
+        P: ToSql,
+    {
         let mut begun = false;
-        let mut rows = rows.into_iter();
         let mut total = 0;
-        let mut next = pipeline::next_batch_chunk(&mut rows);
-        while let Some(pipeline::BatchChunk {
-            rows: encoded,
-            failure,
-        }) = next.take()
-        {
+        let mut i = 0;
+        while chunks.has(i) {
+            let failure = chunks.get(i).failure.take();
             let failure = match (own, failure) {
                 // The call fails whatever the server says: send nothing more of it.
                 (true, Some(failure)) => return Err(self.end_own_batch(begun, failure)),
                 (_, failure) => failure,
             };
             // The next chunk is rendered first, so the last one is known when it is sent.
-            if failure.is_none() {
-                next = pipeline::next_batch_chunk(&mut rows);
-            }
+            let last = failure.is_some() || !chunks.has(i + 1);
+            chunks.sending(i);
             let frames =
-                pipeline::batch_frames(sql, &encoded, own && !begun, own && next.is_none());
+                pipeline::batch_frames(sql, &chunks.get(i).rows, own && !begun, own && last);
             begun |= own;
             self.send(&frames)?;
             let mut reader = pipeline::BatchReader::default();
@@ -1176,6 +1212,7 @@ impl Connection {
             if let Some(error) = reader.failure.or(failure) {
                 return Err(self.end_own_batch(begun, error));
             }
+            i += 1;
         }
         Ok(total)
     }

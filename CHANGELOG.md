@@ -9,6 +9,12 @@
   the error stayed committed. The driver sends its own `BEGIN` with the first batch of rows and its
   `COMMIT` with the last, so the call takes no extra round trip, and it rolls back on an error. This
   holds on every server version. Inside a transaction nothing changes: the call is part of it.
+- That transaction of its own runs again from the first row when it loses a write conflict or a
+  deadlock (`40001`, `40P01`), as the server retried each row before: up to 50 more attempts with a
+  short random pause, the server's own budget for one statement. The driver keeps the rendered rows
+  to send them again, up to 8 MiB; a larger batch, a call inside your transaction, a broken
+  connection and any other error are not retried. The count is that of the attempt that went
+  through.
 - The `run_pipeline` and `Pipeline` docs say what each server does with the statements before a
   failure. NusaDB 0.1.0-beta.25 and later run the statements before one `Sync` as one transaction,
   so a failure takes them back; older servers keep each one that ran. The driver still sends

@@ -764,9 +764,17 @@ struct BatchSeen {
 }
 
 /// Answer extended-query chunks as a server does, failing the row execution numbered `fail_at`
-/// (from 0, not counting `BEGIN` and `COMMIT`) with a unique violation, until the client sends
-/// the simple query `SELECT 'done'`.
+/// (from 0 over the whole conversation, not counting `BEGIN` and `COMMIT`) with a unique
+/// violation, until the client sends the simple query `SELECT 'done'`.
 fn batch_server(fail_at: Option<usize>) -> (u16, mpsc::Receiver<BatchSeen>) {
+    failing_batch_server(fail_at, "23505")
+}
+
+/// [`batch_server`], failing with the SQLSTATE `code`.
+fn failing_batch_server(
+    fail_at: Option<usize>,
+    code: &'static str,
+) -> (u16, mpsc::Receiver<BatchSeen>) {
     let (tx, rx) = mpsc::channel();
     let port = serve(move |peer| {
         let mut seen = BatchSeen::default();
@@ -809,7 +817,7 @@ fn batch_server(fail_at: Option<usize>) -> (u16, mpsc::Receiver<BatchSeen>) {
                     }
                     _ => {
                         if Some(rows) == fail_at {
-                            peer.error("23505", "duplicate key");
+                            peer.error(code, "the row was in the way");
                             skipping = true;
                             if status == b'T' {
                                 status = b'E';
@@ -893,4 +901,139 @@ fn execute_many_inside_a_transaction_brings_none_of_its_own() {
         .iter()
         .all(|sql| sql != "BEGIN" && sql != "COMMIT"));
     assert_eq!(seen.queries, ["BEGIN", "SELECT 'done'"]);
+}
+
+// ---- execute_many: a write conflict runs its own transaction again ----
+
+#[test]
+fn a_write_conflict_runs_the_batch_again_from_its_first_row() {
+    // Row 300 (in the second chunk) conflicts on the first attempt only.
+    let (port, rx) = failing_batch_server(Some(300), "40001");
+    let mut conn = Connection::connect_config(&config(port)).unwrap();
+    let rows: Vec<[i64; 1]> = (0..600).map(|i| [i]).collect();
+    assert_eq!(
+        conn.execute_many("INSERT INTO t VALUES ($1)", &rows)
+            .unwrap(),
+        600,
+        "the count of the attempt that went through"
+    );
+    assert!(!conn.in_transaction());
+    conn.query("SELECT 'done'").unwrap();
+    let seen = rx.recv().unwrap();
+    // The first attempt: two chunks, then a ROLLBACK. The second: all three chunks, from BEGIN.
+    assert_eq!(seen.chunks.len(), 5);
+    assert_eq!(seen.queries, ["ROLLBACK", "SELECT 'done'"]);
+    assert_eq!(seen.chunks[2].first().map(String::as_str), Some("BEGIN"));
+    assert_eq!(seen.chunks[4].last().map(String::as_str), Some("COMMIT"));
+    let rows_sent: usize = seen.chunks[2..]
+        .iter()
+        .map(|c| c.iter().filter(|sql| sql.starts_with("INSERT")).count())
+        .sum();
+    assert_eq!(rows_sent, 3, "the second attempt sent every chunk again");
+}
+
+#[test]
+fn a_deadlock_is_retried_too_but_other_errors_are_not() {
+    let (port, rx) = failing_batch_server(Some(0), "40P01");
+    let mut conn = Connection::connect_config(&config(port)).unwrap();
+    assert_eq!(
+        conn.execute_many("INSERT INTO t VALUES ($1)", [[1_i64], [2]])
+            .unwrap(),
+        2
+    );
+    conn.query("SELECT 'done'").unwrap();
+    assert_eq!(rx.recv().unwrap().chunks.len(), 2);
+
+    let (port, rx) = failing_batch_server(Some(0), "23505");
+    let mut conn = Connection::connect_config(&config(port)).unwrap();
+    let err = conn
+        .execute_many("INSERT INTO t VALUES ($1)", [[1_i64], [2]])
+        .unwrap_err();
+    assert_eq!(err.code(), Some("23505"));
+    conn.query("SELECT 'done'").unwrap();
+    assert_eq!(rx.recv().unwrap().chunks.len(), 1, "sent once");
+}
+
+#[test]
+fn a_conflict_inside_a_transaction_of_the_caller_is_not_retried() {
+    let (port, rx) = failing_batch_server(Some(0), "40001");
+    let mut conn = Connection::connect_config(&config(port)).unwrap();
+    conn.begin().unwrap();
+    let err = conn
+        .execute_many("INSERT INTO t VALUES ($1)", [[1_i64], [2]])
+        .unwrap_err();
+    assert_eq!(err.code(), Some("40001"));
+    conn.query("SELECT 'done'").unwrap();
+    let seen = rx.recv().unwrap();
+    assert_eq!(seen.chunks.len(), 1, "sent once");
+    assert_eq!(
+        seen.queries,
+        ["BEGIN", "SELECT 'done'"],
+        "and not rolled back for the caller"
+    );
+}
+
+#[test]
+fn a_batch_too_large_to_keep_is_not_retried() {
+    // 140 rows of 64 KiB: more rendered data than the driver keeps to send again.
+    let (port, rx) = failing_batch_server(Some(0), "40001");
+    let mut conn = Connection::connect_config(&config(port)).unwrap();
+    let big = "x".repeat(64 << 10);
+    let rows: Vec<[&str; 1]> = (0..140).map(|_| [big.as_str()]).collect();
+    let err = conn
+        .execute_many("INSERT INTO t VALUES ($1)", &rows)
+        .unwrap_err();
+    assert_eq!(err.code(), Some("40001"));
+    assert!(!conn.in_transaction());
+    conn.query("SELECT 'done'").unwrap();
+    let seen = rx.recv().unwrap();
+    assert_eq!(seen.chunks.len(), 1, "sent once");
+    assert_eq!(seen.queries, ["ROLLBACK", "SELECT 'done'"]);
+}
+
+#[test]
+fn the_retries_are_bounded() {
+    // Every row conflicts: the call gives up after 1 + 50 attempts.
+    let (tx, rx) = mpsc::channel();
+    let port = serve(move |peer| {
+        let mut attempts = 0;
+        let mut status = b'I';
+        loop {
+            let (kind, payload) = peer.read();
+            match kind {
+                // After the error the server skips to the Sync.
+                b'P' if status != b'E' => peer.send(b'1', &[]),
+                b'B' if status != b'E' => peer.send(b'2', &[]),
+                b'E' if status == b'I' => {
+                    status = b'T';
+                    attempts += 1;
+                    peer.complete("BEGIN");
+                }
+                b'E' if status == b'T' => {
+                    status = b'E';
+                    peer.error("40001", "the row was in the way");
+                }
+                b'Y' => peer.ready(status),
+                b'Q' => {
+                    let sql = query_text(&payload);
+                    status = b'I';
+                    peer.complete(&sql);
+                    peer.ready(b'I');
+                    if sql == "SELECT 'done'" {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        tx.send(attempts).unwrap();
+    });
+    let mut conn = Connection::connect_config(&config(port)).unwrap();
+    let err = conn
+        .execute_many("INSERT INTO t VALUES ($1)", [[1_i64], [2]])
+        .unwrap_err();
+    assert_eq!(err.code(), Some("40001"));
+    assert!(!conn.in_transaction());
+    conn.query("SELECT 'done'").unwrap();
+    assert_eq!(rx.recv().unwrap(), 51);
 }

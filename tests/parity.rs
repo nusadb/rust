@@ -389,6 +389,87 @@ fn execute_many_pipelines_and_stops_at_the_first_error() {
     assert_eq!(conn.query("SELECT 1").unwrap().rows.len(), 1);
 }
 
+/// Write row `id` of `hot` in an open transaction on a second connection, so a batch touching it
+/// hits a write conflict (40001) at once, and commit after `millis` on another thread.
+fn hold(server: &Server, id: i64, millis: u64) -> std::thread::JoinHandle<()> {
+    let mut holder = connect(server);
+    holder.begin().unwrap();
+    holder
+        .query_params("UPDATE hot SET n = n + 1 WHERE id = $1", &[&id])
+        .unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(millis));
+        holder.commit().unwrap();
+    })
+}
+
+fn hot_table(conn: &mut Connection, rows: i64) {
+    conn.execute("DROP TABLE IF EXISTS hot").unwrap();
+    conn.execute("CREATE TABLE hot (id INT PRIMARY KEY, n INT)")
+        .unwrap();
+    conn.execute(&format!(
+        "INSERT INTO hot SELECT g, 0 FROM generate_series(0, {}) AS g",
+        rows - 1
+    ))
+    .unwrap();
+}
+
+fn hot_values(conn: &mut Connection) -> Vec<i64> {
+    conn.query("SELECT n FROM hot ORDER BY id")
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r.get(0).unwrap())
+        .collect()
+}
+
+#[test]
+fn execute_many_runs_again_after_a_write_conflict() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let mut conn = connect(&server);
+    let update = "UPDATE hot SET n = n + 10 WHERE id = $1";
+    for size in [3_i64, 600] {
+        hot_table(&mut conn, size);
+        let holder = hold(&server, 1, 30);
+        let ids: Vec<[i64; 1]> = (0..size).map(|i| [i]).collect();
+        let count = conn.execute_many(update, &ids).unwrap();
+        holder.join().unwrap();
+        assert_eq!(
+            count, size as u64,
+            "the count of the attempt that went through"
+        );
+        assert!(!conn.in_transaction());
+        let n = hot_values(&mut conn);
+        // 11, not 10: the batch saw the holder's commit, so it ran again after it (a write conflict
+        // does not wait).
+        assert_eq!(n[1], 11, "{size} rows");
+        assert_eq!(n.iter().filter(|v| **v == 10).count() as i64, size - 1);
+    }
+
+    // Inside the caller's transaction the conflict is the caller's to retry.
+    hot_table(&mut conn, 3);
+    let holder = hold(&server, 1, 30);
+    conn.begin().unwrap();
+    let err = conn.execute_many(update, [[0_i64], [1], [2]]).unwrap_err();
+    assert_eq!(err.code(), Some("40001"));
+    conn.rollback().unwrap();
+    holder.join().unwrap();
+    assert_eq!(hot_values(&mut conn), [0, 1, 0]);
+
+    // The retries are bounded: a row held for longer than they last fails the call.
+    hot_table(&mut conn, 3);
+    let holder = hold(&server, 1, 3_000);
+    let started = std::time::Instant::now();
+    let err = conn.execute_many(update, [[0_i64], [1], [2]]).unwrap_err();
+    assert!(started.elapsed() < std::time::Duration::from_millis(2_500));
+    assert_eq!(err.code(), Some("40001"));
+    assert!(!conn.in_transaction());
+    assert_eq!(hot_values(&mut conn), [0, 0, 0]);
+    holder.join().unwrap();
+}
+
 #[test]
 fn execute_many_applies_none_of_its_rows_when_one_fails() {
     let Some(server) = Server::start() else {
