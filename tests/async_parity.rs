@@ -20,6 +20,31 @@ async fn connect(server: &Server) -> AsyncConnection {
         .unwrap()
 }
 
+/// Whether the server runs the statements a pipeline sends before one `Sync` as one transaction
+/// (0.1.0-beta.25 on) rather than committing each on its own (older servers).
+async fn sync_is_one_transaction(server: &Server) -> bool {
+    let mut conn = connect(server).await;
+    conn.execute("CREATE TABLE IF NOT EXISTS sync_probe (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.execute("DELETE FROM sync_probe").await.unwrap();
+    let mut probe = Pipeline::new();
+    probe
+        .push("INSERT INTO sync_probe VALUES (1)", &[])
+        .unwrap()
+        .push("INSERT INTO sync_probe VALUES (1)", &[])
+        .unwrap();
+    assert!(conn.run_pipeline(&probe).await.is_err());
+    let left: i64 = conn
+        .query("SELECT count(*) FROM sync_probe")
+        .await
+        .unwrap()
+        .rows[0]
+        .get(0)
+        .unwrap();
+    left == 0
+}
+
 #[tokio::test]
 async fn async_new_types_and_typed_arrays() {
     let Some(server) = Server::start() else {
@@ -91,6 +116,7 @@ async fn async_batches_and_pipelines() {
     let Some(server) = Server::start() else {
         return;
     };
+    let one_transaction = sync_is_one_transaction(&server).await;
     let mut conn = connect(&server).await;
     conn.execute("CREATE TABLE b (id INT PRIMARY KEY, label TEXT)")
         .await
@@ -113,7 +139,30 @@ async fn async_batches_and_pipelines() {
     let count: i64 = conn.query("SELECT count(*) FROM b").await.unwrap().rows[0]
         .get(0)
         .unwrap();
-    assert_eq!(count, 301);
+    // Outside a transaction the call is one transaction: the row before the failing one is gone.
+    assert_eq!(count, 300);
+    assert!(!conn.in_transaction());
+    // The failing row first, in the middle and last; in one chunk and across several.
+    for size in [3_i64, 600] {
+        for at in [0, size / 2, size - 1] {
+            let rows: Vec<[i64; 2]> = (0..size)
+                .map(|i| [if i == at { 1 } else { 1000 + i }, i])
+                .collect();
+            let err = conn
+                .execute_many("INSERT INTO b VALUES ($1, $2::text)", &rows)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Some(nusadb::sqlstate::UNIQUE_VIOLATION));
+            let count: i64 = conn.query("SELECT count(*) FROM b").await.unwrap().rows[0]
+                .get(0)
+                .unwrap();
+            assert_eq!(count, 300, "{size} rows, failing at {at}");
+            assert!(!conn.in_transaction(), "{size} rows, failing at {at}");
+        }
+    }
+    conn.execute("INSERT INTO b VALUES (301, 'x')")
+        .await
+        .unwrap();
 
     let mut pipeline = Pipeline::new();
     pipeline
@@ -141,7 +190,9 @@ async fn async_batches_and_pipelines() {
     let count: i64 = conn.query("SELECT count(*) FROM b").await.unwrap().rows[0]
         .get(0)
         .unwrap();
-    assert_eq!(count, 300, "the DELETE after the failure did not run");
+    // The DELETE after the failure did not run. The one before it shared its Sync: a server that
+    // runs a Sync as one transaction rolled it back, an older one committed it.
+    assert_eq!(count, if one_transaction { 301 } else { 300 });
 }
 
 #[tokio::test]

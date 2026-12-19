@@ -566,7 +566,9 @@ impl AsyncConnection {
     }
 
     /// [`Connection::execute_many`](crate::Connection::execute_many) on an async connection:
-    /// `sql` once per row of parameters, pipelined, returning the affected-row total.
+    /// `sql` once per row of parameters, pipelined, returning the affected-row total. Outside a
+    /// transaction the call is one transaction: when it returns an error, none of its rows is
+    /// applied.
     ///
     /// # Errors
     /// As [`Connection::execute_many`](crate::Connection::execute_many).
@@ -588,18 +590,31 @@ impl AsyncConnection {
         R: AsRef<[P]>,
         P: ToSql,
     {
+        // Outside a transaction the call brings its own, opened and committed with its first and
+        // last chunks (see the sync twin).
+        let own = self.txn_status == TransactionStatus::Idle;
+        let mut begun = false;
         let mut rows = rows.into_iter();
         let mut total = 0;
-        loop {
-            // Rendered before any await, so the rows need not be `Send`.
-            let Some(chunk) = pipeline::next_batch_chunk(&mut rows) else {
-                return Ok(total);
-            };
+        // Rendered before any await, so the rows need not be `Send`.
+        let mut next = pipeline::next_batch_chunk(&mut rows);
+        while let Some(chunk) = next.take() {
             let pipeline::BatchChunk {
                 rows: encoded,
                 failure,
             } = chunk;
-            let frames = pipeline::batch_frames(sql, &encoded);
+            let failure = match (own, failure) {
+                // The call fails whatever the server says: send nothing more of it.
+                (true, Some(failure)) => return Err(self.end_own_batch(begun, failure).await),
+                (_, failure) => failure,
+            };
+            // The next chunk is rendered first, so the last one is known when it is sent.
+            if failure.is_none() {
+                next = pipeline::next_batch_chunk(&mut rows);
+            }
+            let frames =
+                pipeline::batch_frames(sql, &encoded, own && !begun, own && next.is_none());
+            begun |= own;
             let mut reader = pipeline::BatchReader::default();
             self.send(&frames).await?;
             loop {
@@ -615,9 +630,20 @@ impl AsyncConnection {
             }
             total += reader.affected;
             if let Some(error) = reader.failure.or(failure) {
-                return Err(error);
+                return Err(self.end_own_batch(begun, error).await);
             }
         }
+        Ok(total)
+    }
+
+    /// The error that ends an `execute_many`, after rolling back the transaction the call opened
+    /// for itself (`begun`) when that is still open and the connection can still say so.
+    async fn end_own_batch(&mut self, begun: bool, error: Error) -> Error {
+        if begun && self.txn_status != TransactionStatus::Idle && !self.broken {
+            // The error that ended the call is the one to report.
+            let _ = self.query("ROLLBACK").await;
+        }
+        error
     }
 
     /// [`Connection::run_pipeline`](crate::Connection::run_pipeline) on an async connection.

@@ -746,3 +746,151 @@ fn the_statement_cache_closes_the_least_recently_used() {
     conn.prepare_cached("SELECT new").unwrap();
     assert_eq!(rx.recv().unwrap(), "nusadb_stmt_2");
 }
+
+// ---- execute_many: its own transaction rides in its chunks ----
+
+/// The SQL of a Parse payload: what follows the statement name.
+fn parse_sql(payload: &[u8]) -> String {
+    let len = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    parse_name(&payload[4 + len..])
+}
+
+/// What a client sent during a scripted batch: per `Sync`, the SQL of each Parse; and the simple
+/// queries, in order.
+#[derive(Debug, Default)]
+struct BatchSeen {
+    chunks: Vec<Vec<String>>,
+    queries: Vec<String>,
+}
+
+/// Answer extended-query chunks as a server does, failing the row execution numbered `fail_at`
+/// (from 0, not counting `BEGIN` and `COMMIT`) with a unique violation, until the client sends
+/// the simple query `SELECT 'done'`.
+fn batch_server(fail_at: Option<usize>) -> (u16, mpsc::Receiver<BatchSeen>) {
+    let (tx, rx) = mpsc::channel();
+    let port = serve(move |peer| {
+        let mut seen = BatchSeen::default();
+        let mut chunk = Vec::new();
+        let mut last_sql = String::new();
+        let (mut rows, mut status, mut skipping) = (0_usize, b'I', false);
+        loop {
+            let (kind, payload) = peer.read();
+            match kind {
+                b'Y' => {
+                    seen.chunks.push(std::mem::take(&mut chunk));
+                    skipping = false;
+                    peer.ready(status);
+                }
+                b'Q' => {
+                    let sql = query_text(&payload);
+                    seen.queries.push(sql.clone());
+                    status = if sql == "BEGIN" { b'T' } else { b'I' };
+                    peer.complete(&sql);
+                    peer.ready(status);
+                    if sql == "SELECT 'done'" {
+                        break;
+                    }
+                }
+                _ if skipping => {}
+                b'P' => {
+                    last_sql = parse_sql(&payload);
+                    chunk.push(last_sql.clone());
+                    peer.send(b'1', &[]);
+                }
+                b'B' => peer.send(b'2', &[]),
+                b'E' => match last_sql.as_str() {
+                    "BEGIN" => {
+                        status = b'T';
+                        peer.complete("BEGIN");
+                    }
+                    "COMMIT" => {
+                        status = b'I';
+                        peer.complete("COMMIT");
+                    }
+                    _ => {
+                        if Some(rows) == fail_at {
+                            peer.error("23505", "duplicate key");
+                            skipping = true;
+                            if status == b'T' {
+                                status = b'E';
+                            }
+                        } else {
+                            peer.complete("INSERT 0 1");
+                        }
+                        rows += 1;
+                    }
+                },
+                _ => {}
+            }
+        }
+        tx.send(seen).unwrap();
+    });
+    (port, rx)
+}
+
+#[test]
+fn execute_many_opens_and_commits_its_transaction_without_a_round_trip() {
+    let (port, rx) = batch_server(None);
+    let mut conn = Connection::connect_config(&config(port)).unwrap();
+    let rows: Vec<[i64; 1]> = (0..600).map(|i| [i]).collect();
+    assert_eq!(
+        conn.execute_many("INSERT INTO t VALUES ($1)", &rows)
+            .unwrap(),
+        600
+    );
+    assert!(!conn.in_transaction());
+    conn.query("SELECT 'done'").unwrap();
+    let seen = rx.recv().unwrap();
+    // 600 rows in chunks of 256: three Syncs, as without the transaction, and no query of its own.
+    assert_eq!(seen.chunks.len(), 3);
+    assert_eq!(seen.queries, ["SELECT 'done'"]);
+    assert_eq!(seen.chunks[0].first().map(String::as_str), Some("BEGIN"));
+    assert_eq!(seen.chunks[2].last().map(String::as_str), Some("COMMIT"));
+    let controls = seen
+        .chunks
+        .iter()
+        .flatten()
+        .filter(|sql| *sql == "BEGIN" || *sql == "COMMIT")
+        .count();
+    assert_eq!(controls, 2, "one BEGIN, one COMMIT");
+}
+
+#[test]
+fn a_failing_execute_many_rolls_its_transaction_back() {
+    // The failure in the second chunk: no COMMIT is sent, and the call rolls back what it opened.
+    let (port, rx) = batch_server(Some(300));
+    let mut conn = Connection::connect_config(&config(port)).unwrap();
+    let rows: Vec<[i64; 1]> = (0..600).map(|i| [i]).collect();
+    let err = conn
+        .execute_many("INSERT INTO t VALUES ($1)", &rows)
+        .unwrap_err();
+    assert_eq!(err.code(), Some("23505"));
+    assert!(!conn.in_transaction());
+    conn.query("SELECT 'done'").unwrap();
+    let seen = rx.recv().unwrap();
+    assert_eq!(seen.chunks.len(), 2, "no chunk after the failing one");
+    assert_eq!(seen.chunks[0].first().map(String::as_str), Some("BEGIN"));
+    assert!(seen.chunks.iter().flatten().all(|sql| sql != "COMMIT"));
+    assert_eq!(seen.queries, ["ROLLBACK", "SELECT 'done'"]);
+}
+
+#[test]
+fn execute_many_inside_a_transaction_brings_none_of_its_own() {
+    let (port, rx) = batch_server(None);
+    let mut conn = Connection::connect_config(&config(port)).unwrap();
+    conn.begin().unwrap();
+    let rows: Vec<[i64; 1]> = (0..3).map(|i| [i]).collect();
+    assert_eq!(
+        conn.execute_many("INSERT INTO t VALUES ($1)", &rows)
+            .unwrap(),
+        3
+    );
+    assert!(conn.in_transaction());
+    conn.query("SELECT 'done'").unwrap();
+    let seen = rx.recv().unwrap();
+    assert_eq!(seen.chunks.len(), 1);
+    assert!(seen.chunks[0]
+        .iter()
+        .all(|sql| sql != "BEGIN" && sql != "COMMIT"));
+    assert_eq!(seen.queries, ["BEGIN", "SELECT 'done'"]);
+}

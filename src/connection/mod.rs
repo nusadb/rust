@@ -1103,10 +1103,13 @@ impl Connection {
     /// the row before.
     ///
     /// The first error stops the batch and is returned; the server skips the rest of its chunk
-    /// and no later chunk is sent. Outside a transaction each execution before the error has
-    /// committed on its own, so wrap the call in a transaction to make it all or nothing. A row
-    /// whose values cannot be rendered stops the batch the same way, after the rows before it
-    /// have run.
+    /// and no later chunk is sent. Outside a transaction the call is one transaction: it applies
+    /// every row or, when it returns an error, none of them, the rows before the failing one
+    /// included. That holds for a server error, for a row whose values cannot be rendered and on
+    /// every server version, and costs no extra round trip: the `BEGIN` and `COMMIT` go with the
+    /// first and last chunks. Inside a transaction the call is part of it, and a server error
+    /// leaves it failed, as any failed statement does. To keep each row that succeeds, run one
+    /// statement per row instead.
     ///
     /// ```no_run
     /// # fn demo(conn: &mut nusadb::Connection) -> nusadb::Result<()> {
@@ -1136,10 +1139,32 @@ impl Connection {
         R: AsRef<[P]>,
         P: ToSql,
     {
+        // Outside a transaction the call brings its own, so that it is all or nothing whatever the
+        // server version (from 0.1.0-beta.25 on, the server alone would take back only the failing
+        // chunk).
+        let own = self.txn_status == TransactionStatus::Idle;
+        let mut begun = false;
         let mut rows = rows.into_iter();
         let mut total = 0;
-        while let Some(chunk) = pipeline::next_batch_chunk(&mut rows) {
-            self.send(&pipeline::batch_frames(sql, &chunk.rows))?;
+        let mut next = pipeline::next_batch_chunk(&mut rows);
+        while let Some(pipeline::BatchChunk {
+            rows: encoded,
+            failure,
+        }) = next.take()
+        {
+            let failure = match (own, failure) {
+                // The call fails whatever the server says: send nothing more of it.
+                (true, Some(failure)) => return Err(self.end_own_batch(begun, failure)),
+                (_, failure) => failure,
+            };
+            // The next chunk is rendered first, so the last one is known when it is sent.
+            if failure.is_none() {
+                next = pipeline::next_batch_chunk(&mut rows);
+            }
+            let frames =
+                pipeline::batch_frames(sql, &encoded, own && !begun, own && next.is_none());
+            begun |= own;
+            self.send(&frames)?;
             let mut reader = pipeline::BatchReader::default();
             loop {
                 let frame = self.recv()?;
@@ -1148,16 +1173,27 @@ impl Connection {
                 }
             }
             total += reader.affected;
-            if let Some(error) = reader.failure.or(chunk.failure) {
-                return Err(error);
+            if let Some(error) = reader.failure.or(failure) {
+                return Err(self.end_own_batch(begun, error));
             }
         }
         Ok(total)
     }
 
+    /// The error that ends an `execute_many`, after rolling back the transaction the call opened
+    /// for itself (`begun`) when that is still open and the connection can still say so.
+    fn end_own_batch(&mut self, begun: bool, error: Error) -> Error {
+        if begun && self.txn_status != TransactionStatus::Idle && !self.broken {
+            // The error that ended the call is the one to report.
+            let _ = self.query("ROLLBACK");
+        }
+        error
+    }
+
     /// Run every statement of `pipeline` and return their results, in order. The statements go
-    /// out together (up to 256 before their replies are read) and the server answers each in
-    /// turn.
+    /// out together (up to 256 before their replies are read, then a `Sync`) and the server
+    /// answers each in turn. What a failure leaves of the statements before it outside a
+    /// transaction depends on the server version; see [`Pipeline`].
     ///
     /// # Errors
     /// [`Error::Pipeline`] when a statement fails: it names the statement and holds the results

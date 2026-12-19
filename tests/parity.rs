@@ -20,6 +20,30 @@ fn connect(server: &Server) -> Connection {
     Connection::connect_config(&server.config()).unwrap()
 }
 
+/// Whether the server runs the statements a pipeline sends before one `Sync` as one transaction
+/// (0.1.0-beta.25 on) rather than committing each on its own (older servers).
+fn sync_is_one_transaction(server: &Server) -> bool {
+    let mut conn = connect(server);
+    conn.execute("CREATE TABLE IF NOT EXISTS sync_probe (id INT PRIMARY KEY)")
+        .unwrap();
+    conn.execute("DELETE FROM sync_probe").unwrap();
+    let mut probe = Pipeline::new();
+    probe
+        .push("INSERT INTO sync_probe VALUES (1)", &[])
+        .unwrap()
+        .push("INSERT INTO sync_probe VALUES (1)", &[])
+        .unwrap();
+    assert!(conn.run_pipeline(&probe).is_err());
+    let left: i64 = conn.query("SELECT count(*) FROM sync_probe").unwrap().rows[0]
+        .get(0)
+        .unwrap();
+    left == 0
+}
+
+fn count(conn: &mut Connection, sql: &str) -> i64 {
+    conn.query(sql).unwrap().rows[0].get(0).unwrap()
+}
+
 #[test]
 fn new_types_bind_with_their_tags_and_read_back() {
     let Some(server) = Server::start() else {
@@ -324,7 +348,8 @@ fn execute_many_pipelines_and_stops_at_the_first_error() {
     );
     conn.execute("DELETE FROM b WHERE id >= 700").unwrap();
 
-    // A duplicate key part way: the first error comes back, the rows before it stay.
+    // A duplicate key part way: the first error comes back, and outside a transaction the call is
+    // one transaction, so the rows before it are rolled back with it.
     let batch: Vec<[&dyn ToSql; 2]> = vec![
         [&601_i64, &"a"],
         [&602_i64, &"b"],
@@ -338,10 +363,8 @@ fn execute_many_pipelines_and_stops_at_the_first_error() {
     let count: i64 = conn.query("SELECT count(*) FROM b").unwrap().rows[0]
         .get(0)
         .unwrap();
-    assert_eq!(
-        count, 602,
-        "the rows before the error ran, the one after did not"
-    );
+    assert_eq!(count, 600, "none of the batch's rows stayed");
+    assert!(!conn.in_transaction());
 
     // Inside a transaction the whole batch rolls back with it.
     conn.begin().unwrap();
@@ -352,7 +375,7 @@ fn execute_many_pipelines_and_stops_at_the_first_error() {
     let count: i64 = conn.query("SELECT count(*) FROM b").unwrap().rows[0]
         .get(0)
         .unwrap();
-    assert_eq!(count, 602);
+    assert_eq!(count, 600);
 
     // Updates report what they touched, and an empty batch does nothing.
     let ids: Vec<[i64; 1]> = vec![[1], [2], [999]];
@@ -367,10 +390,83 @@ fn execute_many_pipelines_and_stops_at_the_first_error() {
 }
 
 #[test]
+fn execute_many_applies_none_of_its_rows_when_one_fails() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let mut conn = connect(&server);
+    conn.execute("CREATE TABLE em (id INT PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO em VALUES (-1)").unwrap();
+    // The failing row first, in the middle and last; in one chunk and across several.
+    for size in [3_i64, 600] {
+        for at in [0, size / 2, size - 1] {
+            let rows: Vec<[i64; 1]> = (0..size).map(|i| [if i == at { -1 } else { i }]).collect();
+            let err = conn
+                .execute_many("INSERT INTO em VALUES ($1)", &rows)
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                Some(nusadb::sqlstate::UNIQUE_VIOLATION),
+                "{size} rows, failing at {at}"
+            );
+            assert_eq!(
+                count(&mut conn, "SELECT count(*) FROM em"),
+                1,
+                "{size} rows, failing at {at}"
+            );
+            assert!(!conn.in_transaction(), "{size} rows, failing at {at}");
+        }
+    }
+    // A row whose value cannot be rendered, in the second chunk, takes back the first chunk too.
+    struct Unrenderable(i64);
+    impl ToSql for Unrenderable {
+        fn to_sql_text(&self) -> Option<Vec<u8>> {
+            Some(self.0.to_string().into_bytes())
+        }
+        fn try_to_sql_text(&self) -> nusadb::Result<Option<Vec<u8>>> {
+            if self.0 == 280 {
+                Err(Error::Conversion("cannot render 280".to_owned()))
+            } else {
+                Ok(self.to_sql_text())
+            }
+        }
+    }
+    let rows: Vec<[Unrenderable; 1]> = (0..300_i64).map(|i| [Unrenderable(i)]).collect();
+    assert!(matches!(
+        conn.execute_many("INSERT INTO em VALUES ($1::int)", &rows),
+        Err(Error::Conversion(_))
+    ));
+    assert_eq!(count(&mut conn, "SELECT count(*) FROM em"), 1);
+    assert!(!conn.in_transaction());
+    // A whole batch across chunks commits, and the connection is outside a transaction after.
+    let rows: Vec<[i64; 1]> = (0..512_i64).map(|i| [i]).collect();
+    assert_eq!(
+        conn.execute_many("INSERT INTO em VALUES ($1)", &rows)
+            .unwrap(),
+        512
+    );
+    assert!(!conn.in_transaction());
+    assert_eq!(count(&mut conn, "SELECT count(*) FROM em"), 513);
+    // Inside a transaction the call is part of it.
+    conn.begin().unwrap();
+    conn.execute("INSERT INTO em VALUES (1000)").unwrap();
+    assert_eq!(
+        conn.execute_many("INSERT INTO em VALUES ($1)", [[1001_i64], [1002]])
+            .unwrap(),
+        2
+    );
+    assert!(conn.in_transaction());
+    conn.commit().unwrap();
+    assert_eq!(count(&mut conn, "SELECT count(*) FROM em"), 516);
+}
+
+#[test]
 fn pipelines_return_a_result_per_statement_and_name_the_failure() {
     let Some(server) = Server::start() else {
         return;
     };
+    let one_transaction = sync_is_one_transaction(&server);
     let mut conn = connect(&server);
     conn.execute("CREATE TABLE p (id INT PRIMARY KEY)").unwrap();
     let mut pipeline = Pipeline::new();
@@ -416,11 +512,14 @@ fn pipelines_return_a_result_per_statement_and_name_the_failure() {
         .iter()
         .map(|r| r.get(0).unwrap())
         .collect();
-    assert_eq!(
-        ids,
-        [1, 2, 3, 10],
-        "the statement after the failure was skipped"
-    );
+    // The statement after the failure was skipped. The one before it shared its Sync: a server
+    // that runs a Sync as one transaction rolled it back, an older one committed it.
+    let expected: &[i64] = if one_transaction {
+        &[1, 2, 3]
+    } else {
+        &[1, 2, 3, 10]
+    };
+    assert_eq!(ids, expected);
     let err = conn.run_pipeline(&failing).unwrap_err();
     assert_eq!(err.code(), Some(nusadb::sqlstate::UNIQUE_VIOLATION));
 

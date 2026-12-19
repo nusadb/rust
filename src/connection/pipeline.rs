@@ -36,12 +36,17 @@ pub(crate) fn encode_params<P: ToSql>(params: &[P]) -> Result<Encoded> {
 
 /// Statements queued to run together. Build it with [`Pipeline::push`], then run it with
 /// `Connection::run_pipeline` (or the async twin): every statement is sent, the server answers
-/// them in order, and one `Sync` ends the lot.
+/// them in order, and one `Sync` ends each chunk of up to 256 statements.
 ///
 /// When a statement fails, the server skips the rest, and the call returns
-/// [`Error::Pipeline`] naming the failed statement, with the results of the ones before it. Outside
-/// a transaction each statement that ran has committed on its own; inside one, the transaction is
-/// failed, as with any other error.
+/// [`Error::Pipeline`] naming the failed statement, with the results of the ones before it.
+/// Inside a transaction, the transaction is failed, as with any other error. Outside one, what
+/// the statements before the failure leave depends on the server: from NusaDB 0.1.0-beta.25 on,
+/// the statements of one chunk run as one transaction, which the failure rolls back, so none of
+/// them is applied (their results still say what each did); older servers commit each statement
+/// on its own, so the ones before the failure stay. The driver sends the same messages to both.
+/// Run the pipeline inside a transaction for all or nothing on every server, or run the
+/// statements one at a time to keep each one that succeeds.
 ///
 /// ```no_run
 /// # fn demo(conn: &mut nusadb::Connection) -> nusadb::Result<()> {
@@ -219,10 +224,25 @@ where
     (!chunk.rows.is_empty()).then_some(chunk)
 }
 
-/// The frames that run `sql` once per row, ending in `Sync`. The statement is parsed again only
-/// when a row's parameter types differ from the row before (a `NULL` among numbers, say).
-pub(crate) fn batch_frames(sql: &str, rows: &[Encoded]) -> Vec<u8> {
-    let mut out = Vec::new();
+/// The frames that run `sql` through the unnamed statement with no parameters: the `BEGIN` and
+/// `COMMIT` of an `execute_many` that brings its own transaction. Sent with its first and last
+/// chunks, they cost no round trip; a failing row makes the server skip the `COMMIT`.
+fn control_frames(sql: &str) -> Vec<u8> {
+    let mut out = parse_frame("", sql, &[]);
+    out.extend_from_slice(&bind_frame("", "", &[], false));
+    out.extend_from_slice(&execute_portal("", 0));
+    out
+}
+
+/// The frames that run `sql` once per row, ending in `Sync`, opened by a `BEGIN` when `begin` and
+/// closed by a `COMMIT` when `commit`. The statement is parsed again only when a row's parameter
+/// types differ from the row before (a `NULL` among numbers, say).
+pub(crate) fn batch_frames(sql: &str, rows: &[Encoded], begin: bool, commit: bool) -> Vec<u8> {
+    let mut out = if begin {
+        control_frames("BEGIN")
+    } else {
+        Vec::new()
+    };
     let mut parsed: Option<&[u8]> = None;
     for (params, tags) in rows {
         if parsed != Some(tags.as_slice()) {
@@ -231,6 +251,9 @@ pub(crate) fn batch_frames(sql: &str, rows: &[Encoded]) -> Vec<u8> {
         }
         out.extend_from_slice(&bind_frame("", "", params, false));
         out.extend_from_slice(&execute_portal("", 0));
+    }
+    if commit {
+        out.extend_from_slice(&control_frames("COMMIT"));
     }
     out.extend_from_slice(&Writer::new().frame(frontend::SYNC));
     out
@@ -315,7 +338,7 @@ mod tests {
             (vec![None], vec![]),
             (vec![Some(b"3".to_vec())], vec![2]),
         ];
-        let frames = batch_frames("INSERT INTO t VALUES ($1)", &rows);
+        let frames = batch_frames("INSERT INTO t VALUES ($1)", &rows, false, false);
         let kinds: Vec<u8> = {
             let mut kinds = Vec::new();
             let mut at = 0;
@@ -332,6 +355,33 @@ mod tests {
             kinds
         };
         assert_eq!(kinds, b"PBEBEPBEPBEY");
+    }
+
+    #[test]
+    fn a_batch_of_its_own_opens_and_commits_inside_its_chunks() {
+        let rows = vec![(vec![Some(b"1".to_vec())], vec![2])];
+        let kinds = |frames: &[u8]| {
+            let mut out = Vec::new();
+            let mut at = 0;
+            while at < frames.len() {
+                out.push(frames[at]);
+                at += u32::from_be_bytes([
+                    frames[at + 1],
+                    frames[at + 2],
+                    frames[at + 3],
+                    frames[at + 4],
+                ]) as usize;
+            }
+            out
+        };
+        assert_eq!(kinds(&batch_frames("I", &rows, true, false)), b"PBEPBEY");
+        assert_eq!(kinds(&batch_frames("I", &rows, false, true)), b"PBEPBEY");
+        assert_eq!(kinds(&batch_frames("I", &rows, true, true)), b"PBEPBEPBEY");
+        let both = batch_frames("I", &rows, true, true);
+        let text = String::from_utf8_lossy(&both);
+        let begin = text.find("BEGIN").unwrap();
+        let commit = text.find("COMMIT").unwrap();
+        assert!(begin < commit, "BEGIN first, COMMIT last");
     }
 
     #[test]

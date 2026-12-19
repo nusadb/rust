@@ -189,8 +189,9 @@ transaction. Set `prepare_threshold: None` (or `?prepare_threshold=none`) to tur
 `execute_many` runs one statement once per row of parameters. The executions are pipelined (up to
 256 go out before their replies are read), the statement is parsed again only when a row's parameter
 types change, and the call returns the total of the affected rows. The first error stops the batch
-and is returned; outside a transaction the rows before it have committed, so wrap the call in a
-transaction to make it all or nothing.
+and is returned. Outside a transaction the call is one transaction of its own: when it fails, none
+of its rows is applied, on every server version. Its `BEGIN` and `COMMIT` go out with the first and
+last batch of rows, so this costs no extra round trip. Inside a transaction the call is part of it.
 
 ```rust
 let rows: Vec<[&dyn nusadb::ToSql; 2]> = vec![[&1_i64, &"ann"], [&2_i64, &"bob"]];
@@ -211,7 +212,12 @@ let results = conn.run_pipeline(&pipeline)?;
 ```
 
 When a statement fails the server skips the rest, and the error is `Error::Pipeline { index, source,
-completed }`: which statement failed, why, and the results of the ones before it.
+completed }`: which statement failed, why, and the results of the ones before it. The driver sends
+the statements as you queued them, with one `Sync` per 256. Outside a transaction, what a failure
+leaves of the statements before it depends on the server: from NusaDB 0.1.0-beta.25 on, the
+statements before one `Sync` run as one transaction, so the failure takes them back too; older
+servers commit each statement on its own, so those before the failure stay. Run the pipeline inside
+a transaction to get all or nothing on every server.
 
 ## Server-side cursors
 
