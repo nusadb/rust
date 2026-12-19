@@ -195,7 +195,7 @@ last batch of rows, so this costs no extra round trip. Inside a transaction the 
 
 When that transaction of its own loses a write conflict or a deadlock (SQLSTATE `40001` or `40P01`),
 the call runs again from its first row, as the server does for a single statement outside a
-transaction: up to 50 more attempts, each after a short random pause (below 0.2 ms at first,
+transaction: up to 50 more attempts, each after a short random pause (below 0.4 ms before the first retry,
 doubling, at most 5 ms). The rows are read once, so the driver keeps them to send again, up to
 8 MiB of rendered parameters; a larger batch is not retried. Any other error, a broken connection
 or a call inside your transaction is not retried either; there the conflict is yours to retry, with
