@@ -18,11 +18,11 @@ it decodes all 27 wire value types, from text or binary results.
 
 ```toml
 [dependencies]
-nusadb = "0.1.4"                                            # sync, plaintext (default)
-# nusadb = { version = "0.1.4", features = ["tls"] }        # + sync TLS
-# nusadb = { version = "0.1.4", features = ["async"] }      # + Tokio async API
-# nusadb = { version = "0.1.4", features = ["async-tls"] }  # + async over TLS
-# nusadb = { version = "0.1.4", features = ["derive"] }     # + #[derive(FromRow)], migrations!
+nusadb = "0.1.5"                                            # sync, plaintext (default)
+# nusadb = { version = "0.1.5", features = ["tls"] }        # + sync TLS
+# nusadb = { version = "0.1.5", features = ["async"] }      # + Tokio async API
+# nusadb = { version = "0.1.5", features = ["async-tls"] }  # + async over TLS
+# nusadb = { version = "0.1.5", features = ["derive"] }     # + #[derive(FromRow)], migrations!
 ```
 
 ### Features
@@ -497,8 +497,8 @@ value of the wrong type does not compile, and every value goes to the server as 
 never pasted into the SQL.
 
 ```toml
-nusadb = { version = "0.1.4", features = ["bensin"] }          # sync
-# nusadb = { version = "0.1.4", features = ["bensin", "async"] } # + the _async methods
+nusadb = { version = "0.1.5", features = ["bensin"] }          # sync
+# nusadb = { version = "0.1.5", features = ["bensin", "async"] } # + the _async methods
 ```
 
 Columns of `chrono`, `uuid`, `serde_json` and `rust_decimal` types need the driver features of the

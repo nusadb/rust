@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.5
+
+### Changed
+
+- `execute_many` outside a transaction is now one transaction: when it returns an error, none of
+  its rows is applied, the rows before the failing one included. Before, each row that ran ahead of
+  the error stayed committed. The driver sends its own `BEGIN` with the first batch of rows and its
+  `COMMIT` with the last, so the call takes no extra round trip, and it rolls back on an error. This
+  holds on every server version. Inside a transaction nothing changes: the call is part of it.
+- The `run_pipeline` and `Pipeline` docs say what each server does with the statements before a
+  failure. NusaDB 0.1.0-beta.25 and later run the statements before one `Sync` as one transaction,
+  so a failure takes them back; older servers keep each one that ran. The driver still sends
+  exactly what was queued, so wrap a pipeline in a transaction for all or nothing on every server.
+
 ## 0.1.4
 
 ### Added
