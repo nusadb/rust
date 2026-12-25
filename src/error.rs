@@ -104,6 +104,11 @@ impl Error {
         self.code() == Some(crate::sqlstate::QUERY_CANCELED)
     }
 
+    /// Whether the error is a socket that timed out.
+    pub(crate) fn is_timeout(&self) -> bool {
+        matches!(self, Self::Io(e) if e.kind() == std::io::ErrorKind::TimedOut)
+    }
+
     /// Whether the error is a socket or protocol failure. A connection that hit one while talking
     /// to the server reports [`is_broken`](crate::Connection::is_broken), and a pool drops it.
     #[must_use]

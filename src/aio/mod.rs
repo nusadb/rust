@@ -10,6 +10,7 @@
 pub(crate) mod client;
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,13 +20,13 @@ use tokio::net::TcpStream;
 use crate::connection::copy;
 use crate::connection::notice::{decode_notice, Notice, NoticeHandler, NoticeSink};
 use crate::connection::pipeline::{self, Pipeline};
-use crate::connection::pool::PoolOptions;
+use crate::connection::pool::{acquire_timed_out, PoolOptions, CHECKING, OPENING, WAITING};
 use crate::connection::{
-    bind_frame, check_copy_format, close_statement, copy_count, decode_error, decode_notification,
-    describe_portal, execute_portal, fill_rows, param_tags, parse_frame, quote_identifier,
-    quote_literal, session_sql, set_keepalive, wrong_direction, CancelHandle, Config, Notification,
-    Prepared, QueryResult, ResultAccumulator, Row, StreamState, StreamStep, COPY_BINARY, COPY_TEXT,
-    STATEMENT_CACHE_SIZE,
+    bind_frame, check_copy_format, close_statement, connect_timed_out, copy_count, decode_error,
+    decode_notification, describe_portal, execute_portal, fill_rows, param_tags, parse_frame,
+    quote_identifier, quote_literal, session_sql, set_keepalive, wrong_direction, CancelHandle,
+    Config, Notification, Prepared, QueryResult, ResultAccumulator, Row, StreamState, StreamStep,
+    COPY_BINARY, COPY_TEXT, STATEMENT_CACHE_SIZE,
 };
 use crate::error::{Error, Result};
 use crate::types::value::{ToSql, Value};
@@ -167,9 +168,20 @@ impl AsyncConnection {
     }
 
     /// Open a connection from an explicit [`Config`].
+    ///
+    /// With [`Config::connect_timeout`] set, the whole of opening the connection must fit in it:
+    /// the TCP connect, the TLS handshake, the startup and authentication exchange, and the
+    /// session settings, until the server is ready for queries. A server at its connection limit
+    /// keeps a new connection waiting in its queue; past the timeout this returns an
+    /// [`Error::Io`] of kind [`std::io::ErrorKind::TimedOut`].
     pub async fn connect_config(config: &Config) -> Result<Self> {
         let started = crate::connection::trace::start();
-        let result = Self::connect_untraced(config).await;
+        let result = match config.connect_timeout {
+            Some(timeout) => tokio::time::timeout(timeout, Self::connect_untraced(config))
+                .await
+                .unwrap_or_else(|_| Err(connect_timed_out(config))),
+            None => Self::connect_untraced(config).await,
+        };
         crate::connection::trace::connected(
             &config.host,
             config.port,
@@ -181,16 +193,7 @@ impl AsyncConnection {
     }
 
     async fn connect_untraced(config: &Config) -> Result<Self> {
-        let connect = TcpStream::connect((config.host.as_str(), config.port));
-        let tcp = match config.connect_timeout {
-            Some(timeout) => tokio::time::timeout(timeout, connect).await.map_err(|_| {
-                Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "connect timed out",
-                ))
-            })??,
-            None => connect.await?,
-        };
+        let tcp = TcpStream::connect((config.host.as_str(), config.port)).await?;
         tcp.set_nodelay(true).ok();
         set_keepalive(&socket2::SockRef::from(&tcp), config.keepalive)?;
         let transport = build_async_transport(tcp, config).await?;
@@ -1555,8 +1558,10 @@ async fn build_async_transport(tcp: TcpStream, config: &Config) -> Result<AsyncT
 }
 
 /// An async connection pool: [`AsyncPool::get`] awaits a free connection (up to the pool's size,
-/// at most [`PoolOptions::acquire_timeout`]), opening one on demand, and returns it to the pool on
-/// drop. A returned connection is cleaned before its next use: one left inside a transaction is
+/// the whole checkout within [`PoolOptions::acquire_timeout`]), opening one on demand, and returns
+/// it to the pool on drop. As with [`Pool`](crate::Pool), a pool larger than the server's
+/// `--max-connections` limit can wait in the server's queue for a new connection; the acquire
+/// timeout bounds that wait too. A returned connection is cleaned before its next use: one left inside a transaction is
 /// rolled back, and with [`PoolOptions::reset_on_return`] its session is reset; a broken one, or one
 /// past [`PoolOptions::idle_timeout`] or [`PoolOptions::max_lifetime`], is closed instead.
 #[derive(Clone)]
@@ -1596,21 +1601,40 @@ impl AsyncPool {
 
     /// Check out a connection, awaiting a free slot when the pool is saturated.
     ///
+    /// The acquire timeout bounds the whole call: waiting for a free slot, cleaning a returned
+    /// connection, opening a new one (until the server is ready for queries) and the checkout
+    /// test. A server at its `--max-connections` limit keeps a new connection waiting in its
+    /// queue, so a pool larger than that limit can wait on the server rather than on the pool;
+    /// the acquire timeout ends that wait too. A connection that was not ready in time is closed
+    /// and its slot given back.
+    ///
     /// # Errors
-    /// [`Error::Pool`] when no connection frees up within the acquire timeout; a connection error
-    /// when opening a new one fails.
+    /// [`Error::Pool`] when no connection is ready within the acquire timeout; a connection error
+    /// when opening a new one fails, or when it does not open within the config's connect
+    /// timeout, if that ends first.
     pub async fn get(&self) -> Result<AsyncPooled> {
-        let acquire = Arc::clone(&self.sem).acquire_owned();
-        let permit = match self.options.acquire_timeout {
-            Some(limit) => tokio::time::timeout(limit, acquire).await.map_err(|_| {
-                Error::Pool(format!(
-                    "no connection became free within {limit:?} (pool size {})",
-                    self.options.max_size()
-                ))
-            })?,
-            None => acquire.await,
+        let Some(limit) = self.options.acquire_timeout else {
+            return self.checkout(&AtomicU8::new(WAITING)).await;
+        };
+        // What the checkout was doing when the time ran out, for the error.
+        let stage = AtomicU8::new(WAITING);
+        match tokio::time::timeout(limit, self.checkout(&stage)).await {
+            Ok(result) => result,
+            Err(_) => Err(acquire_timed_out(
+                stage.load(Ordering::Relaxed),
+                limit,
+                self.options.max_size(),
+            )),
         }
-        .map_err(|_| Error::Pool("pool closed".to_owned()))?;
+    }
+
+    /// [`Self::get`] without its time limit; `stage` records what it is doing.
+    async fn checkout(&self, stage: &AtomicU8) -> Result<AsyncPooled> {
+        let permit = Arc::clone(&self.sem)
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Pool("pool closed".to_owned()))?;
+        stage.store(CHECKING, Ordering::Relaxed);
         // Close every connection that has outlived its limits, not only the ones checked out.
         let expired: Vec<AsyncIdle> = self.idle.lock().map_or_else(
             |_| Vec::new(),
@@ -1628,6 +1652,7 @@ impl AsyncPool {
         loop {
             let next = self.idle.lock().ok().and_then(|mut idle| idle.pop());
             let Some(idle) = next else {
+                stage.store(OPENING, Ordering::Relaxed);
                 let conn = AsyncConnection::connect_config(&self.config).await?;
                 return Ok(AsyncPooled {
                     conn: Some(conn),
@@ -1637,6 +1662,7 @@ impl AsyncPool {
                     _permit: permit,
                 });
             };
+            stage.store(CHECKING, Ordering::Relaxed);
             if self.options.expired(idle.opened, idle.since) {
                 idle.conn.close().await;
                 continue;

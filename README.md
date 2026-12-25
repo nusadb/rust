@@ -72,7 +72,7 @@ nusadbs://app@db.example.com/shop                  TLS, verified against the pub
 
 | URL key | `Config` field | meaning |
 | --- | --- | --- |
-| `connect_timeout` | `connect_timeout` | give up connecting after this long (each address of the host is tried) |
+| `connect_timeout` | `connect_timeout` | give up connecting after this long: TCP connect (every address of the host, together), TLS, startup and authentication, until the server is ready for queries |
 | `statement_timeout` | `statement_timeout` | the server cancels a statement that runs longer (SQLSTATE `57014`) |
 | `keepalive` | `keepalive` | TCP keepalive probes after this much idle time, so a dead peer is noticed |
 | `tls` | `tls` | `disable`, `require` (public roots) or `insecure` (no verification; tests only) |
@@ -370,6 +370,18 @@ let pool = Pool::with_options(
 
 `PooledConnection::discard()` drops a connection instead of returning it. `AsyncPool` takes the same
 options.
+
+The acquire timeout bounds the whole of `get()`: waiting for a free connection, opening a new one
+and the checkout test. Past it `get()` returns `Error::Pool`, gives back its place in the pool and
+closes the connection it was opening. `connect_timeout` bounds each new connection on its own, from
+the TCP connect to the moment the server is ready for queries, so the shorter of the two ends a slow
+open.
+
+Keep the pool within the server's connection limit. The server serves at most `--max-connections`
+connections at once (25 by default) and keeps further ones waiting in its queue until a connection
+ends, so a pool larger than that limit, or pools on several hosts that add up past it, wait on the
+server rather than on the pool. The acquire timeout ends that wait; a server started with
+`--reject-excess-connections` refuses such a connection at once with `53300` instead.
 
 ## ORM / query builder
 
@@ -891,6 +903,15 @@ it they skip cleanly.
 
 ```bash
 NUSADB_SERVER_BIN=/path/to/nusadb-server cargo test --all-features
+```
+
+`tests/server_queue.rs` needs a server at its connection limit. It starts one from
+`NUSADB_SERVER_BIN` with `--max-connections 2`, or uses the server at `NUSADB_QUEUE_URL`, which must
+run with `--max-connections 2` and have no other clients:
+
+```bash
+docker run -d --rm -p 5679:5678 nusadb/nusadb --listen 0.0.0.0:5678 --data-dir /var/lib/nusadb --max-connections 2
+NUSADB_QUEUE_URL=nusadb://nusadb-root@127.0.0.1:5679/nusadb cargo test --all-features --test server_queue
 ```
 
 ## License

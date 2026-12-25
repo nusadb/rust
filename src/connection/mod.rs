@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::io::BufReader;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::connection::notice::{decode_notice, Notice, NoticeHandler, NoticeSink};
 use crate::connection::pipeline::Pipeline;
@@ -41,7 +41,12 @@ pub struct Config {
     pub password: Option<String>,
     /// Target database (default `nusadb`).
     pub database: String,
-    /// Optional connect timeout.
+    /// The longest opening a connection may take, or `None` for no limit: the TCP connect (all
+    /// the host's addresses together), the TLS handshake, the startup and authentication
+    /// exchange, and the session settings, until the server is ready for queries. A server at its
+    /// `--max-connections` limit keeps a new connection waiting in its queue, and this ends that
+    /// wait too, with an [`Error::Io`] of kind [`std::io::ErrorKind::TimedOut`]. It also bounds
+    /// the connection a [`CancelHandle`] opens.
     pub connect_timeout: Option<Duration>,
     /// TLS settings, or `None` for a plaintext connection. Requires the `tls` feature to take effect
     /// (a `Some` value without the feature is a [`Error::Config`] at connect time).
@@ -563,9 +568,21 @@ impl Connection {
     }
 
     /// Open a connection from an explicit [`Config`].
+    ///
+    /// With [`Config::connect_timeout`] set, the whole of opening the connection must fit in it:
+    /// the TCP connect, the TLS handshake, the startup and authentication exchange, and the
+    /// session settings, until the server is ready for queries. A server at its connection limit
+    /// keeps a new connection waiting in its queue; past the timeout this returns an
+    /// [`Error::Io`] of kind [`std::io::ErrorKind::TimedOut`].
     pub fn connect_config(config: &Config) -> Result<Self> {
+        Self::open(config, None)
+    }
+
+    /// Open a connection that must be ready by `limit`, as well as within the config's connect
+    /// timeout. A pool uses it to keep a checkout within its acquire timeout.
+    pub(crate) fn open(config: &Config, limit: Option<Instant>) -> Result<Self> {
         let started = crate::connection::trace::start();
-        let result = Self::connect_untraced(config);
+        let result = Self::open_untraced(config, limit);
         crate::connection::trace::connected(
             &config.host,
             config.port,
@@ -576,19 +593,22 @@ impl Connection {
         result
     }
 
-    fn connect_untraced(config: &Config) -> Result<Self> {
-        let tcp = match config.connect_timeout {
-            // Every resolved address in turn, as a plain connect does.
-            Some(timeout) => connect_any(
-                (config.host.as_str(), config.port).to_socket_addrs()?,
-                timeout,
-            )?
-            .ok_or_else(|| Error::Config(format!("could not resolve host {:?}", config.host)))?,
-            None => TcpStream::connect((config.host.as_str(), config.port))?,
-        };
+    fn open_untraced(config: &Config, limit: Option<Instant>) -> Result<Self> {
+        let deadline = earliest(config.connect_timeout.map(|t| Instant::now() + t), limit);
+        Self::open_by(config, deadline).map_err(|e| match deadline {
+            Some(deadline) if Instant::now() >= deadline && e.is_timeout() => {
+                connect_timed_out(config)
+            }
+            _ => e,
+        })
+    }
+
+    fn open_by(config: &Config, deadline: Option<Instant>) -> Result<Self> {
+        let tcp = tcp_connect(config, deadline)?;
         tcp.set_nodelay(true).ok();
         set_keepalive(&socket2::SockRef::from(&tcp), config.keepalive)?;
-        let transport = build_transport(tcp, config)?;
+        let mut transport = build_transport(tcp, config)?;
+        transport.set_deadline(deadline)?;
         let mut conn = Self {
             stream: BufReader::new(transport),
             cancel_target: Config {
@@ -612,6 +632,7 @@ impl Connection {
         };
         conn.handshake(config)?;
         conn.apply_session()?;
+        conn.set_deadline(None)?;
         Ok(conn)
     }
 
@@ -1787,6 +1808,12 @@ impl Connection {
         self.stream.get_ref().tcp().set_read_timeout(timeout).ok();
     }
 
+    /// Make every read and write fail once `deadline` has passed (`None` lifts the limit). A
+    /// read or write past it breaks the connection.
+    pub(crate) fn set_deadline(&mut self, deadline: Option<Instant>) -> Result<()> {
+        Ok(self.stream.get_mut().set_deadline(deadline)?)
+    }
+
     /// Whether reading or writing the socket has failed or the server's reply could not be read.
     /// A broken connection's state is unknown; drop it rather than reuse it.
     #[must_use]
@@ -2101,19 +2128,56 @@ impl Drop for RowStream<'_> {
     }
 }
 
-/// Connect to the first of `addrs` that answers within `timeout` each; `None` when there are none.
+/// The TCP connection to `config`'s host: every resolved address in turn, as a plain connect does,
+/// all of them within `deadline` when there is one.
+fn tcp_connect(config: &Config, deadline: Option<Instant>) -> Result<TcpStream> {
+    let Some(deadline) = deadline else {
+        return Ok(TcpStream::connect((config.host.as_str(), config.port))?);
+    };
+    connect_any(
+        (config.host.as_str(), config.port).to_socket_addrs()?,
+        deadline,
+    )?
+    .ok_or_else(|| Error::Config(format!("could not resolve host {:?}", config.host)))
+}
+
+/// Connect to the first of `addrs` that answers before `deadline`; `None` when there are none.
 fn connect_any(
     addrs: impl Iterator<Item = std::net::SocketAddr>,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<Option<TcpStream>> {
     let mut last = None;
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, timeout) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        }
+        match TcpStream::connect_timeout(&addr, left) {
             Ok(tcp) => return Ok(Some(tcp)),
             Err(e) => last = Some(e),
         }
     }
     last.map_or(Ok(None), |e| Err(e.into()))
+}
+
+/// The earlier of two optional deadlines.
+pub(crate) fn earliest<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The error for a connection that was not ready for queries in time.
+pub(crate) fn connect_timed_out(config: &Config) -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!(
+            "timed out connecting to {}:{} before the server was ready for queries \
+             (a server at its connection limit keeps new connections waiting in its queue)",
+            config.host, config.port
+        ),
+    ))
 }
 
 /// The statement that applies `config`'s session settings, if it asks for any.
@@ -2171,17 +2235,10 @@ impl CancelHandle {
     /// cancellation of the target's in-flight statement (§13). Best-effort: a wrong or stale key
     /// cancels nothing.
     pub fn cancel(&self) -> Result<()> {
-        let tcp = match self.target.connect_timeout {
-            Some(timeout) => {
-                let addr = (self.target.host.as_str(), self.target.port)
-                    .to_socket_addrs()?
-                    .next()
-                    .ok_or_else(|| Error::Config(format!("cannot resolve {}", self.target.host)))?;
-                TcpStream::connect_timeout(&addr, timeout)?
-            }
-            None => TcpStream::connect((self.target.host.as_str(), self.target.port))?,
-        };
+        let deadline = self.target.connect_timeout.map(|t| Instant::now() + t);
+        let tcp = tcp_connect(&self.target, deadline)?;
         let mut stream = build_transport(tcp, &self.target)?;
+        stream.set_deadline(deadline)?;
         let frame = Writer::new()
             .u32(self.pid)
             .u32(self.secret)
@@ -2196,7 +2253,7 @@ impl CancelHandle {
 /// feature) an implicit TLS 1.3 client stream handshaked before any frame is sent (§5.1).
 fn build_transport(tcp: TcpStream, config: &Config) -> Result<Transport> {
     let Some(tls) = &config.tls else {
-        return Ok(Transport::Plain(tcp));
+        return Ok(Transport::plain(tcp));
     };
     #[cfg(feature = "tls")]
     {
@@ -2204,9 +2261,7 @@ fn build_transport(tcp: TcpStream, config: &Config) -> Result<Transport> {
         let server_name = crate::transport::tls::server_name(&config.host)?;
         let conn = rustls::ClientConnection::new(client_config, server_name)
             .map_err(|e| Error::Protocol(format!("TLS handshake setup: {e}")))?;
-        Ok(Transport::Tls(Box::new(rustls::StreamOwned::new(
-            conn, tcp,
-        ))))
+        Ok(Transport::tls(rustls::StreamOwned::new(conn, tcp)))
     }
     #[cfg(not(feature = "tls"))]
     {
@@ -2313,14 +2368,51 @@ mod tests {
             l.local_addr().unwrap()
         };
         let addrs = vec![closed, open.local_addr().unwrap()];
-        let tcp = connect_any(addrs.into_iter(), Duration::from_secs(2))
-            .unwrap()
-            .unwrap();
+        let soon = || Instant::now() + Duration::from_secs(2);
+        let tcp = connect_any(addrs.into_iter(), soon()).unwrap().unwrap();
         assert_eq!(tcp.peer_addr().unwrap(), open.local_addr().unwrap());
-        assert!(connect_any(vec![closed].into_iter(), Duration::from_secs(2)).is_err());
-        assert!(connect_any(std::iter::empty(), Duration::from_secs(2))
-            .unwrap()
-            .is_none());
+        assert!(connect_any(vec![closed].into_iter(), soon()).is_err());
+        assert!(connect_any(std::iter::empty(), soon()).unwrap().is_none());
+        // Past the deadline no address is tried.
+        let err = connect_any(vec![open.local_addr().unwrap()].into_iter(), Instant::now())
+            .err()
+            .unwrap();
+        assert!(err.is_timeout(), "{err:?}");
+    }
+
+    #[test]
+    fn the_earlier_deadline_wins() {
+        assert_eq!(earliest(Some(3), Some(2)), Some(2));
+        assert_eq!(earliest(Some(3), None), Some(3));
+        assert_eq!(earliest(None, Some(2)), Some(2));
+        assert_eq!(earliest::<u8>(None, None), None);
+    }
+
+    /// A server that accepts connections and never answers, as one that keeps them in its queue.
+    fn silent_server() -> (Config, std::net::TcpListener) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = Config {
+            host: "127.0.0.1".to_owned(),
+            port: listener.local_addr().unwrap().port(),
+            password: None,
+            ..Config::default()
+        };
+        (config, listener)
+    }
+
+    #[test]
+    fn an_earlier_limit_ends_the_connect_first() {
+        let (config, _listener) = silent_server();
+        let config = Config {
+            connect_timeout: Some(Duration::from_secs(30)),
+            ..config
+        };
+        let started = Instant::now();
+        let limit = Instant::now() + Duration::from_millis(200);
+        let err = Connection::open(&config, Some(limit)).err().unwrap();
+        assert!(err.is_timeout(), "{err:?}");
+        assert!(err.to_string().contains("ready for queries"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
