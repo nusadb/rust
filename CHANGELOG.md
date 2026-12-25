@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.1.6
+
+### Fixed
+
+- `AsyncPool::get` and `Pool::get` no longer wait forever when the server keeps a new connection in
+  its queue. The acquire timeout used to bound only the wait for a free place in the pool; opening
+  the connection after that had no limit, and a server at its `--max-connections` limit (25 by
+  default) holds a further connection in its queue until another one ends. The acquire timeout now
+  bounds the whole of `get()`: waiting for a free place, cleaning a returned connection, opening a
+  new one until the server is ready for queries, and the checkout test. Past it `get()` returns
+  `Error::Pool` saying which of these ran out of time, gives back its place in the pool and closes
+  the connection it was opening.
+- `connect_timeout` now bounds the whole of opening a connection, sync and async: the TCP connect,
+  the TLS handshake, the startup and authentication exchange and the session settings, until the
+  server is ready for queries. It used to bound only the TCP connect. Past it the connect fails with
+  an `Error::Io` of kind `TimedOut`. The connection a `CancelHandle` opens is bounded the same way.
+
+### Changed
+
+- With `connect_timeout` set, the sync connect tries the host's addresses within that one timeout
+  together; it used to give each address the full timeout.
+- A zero acquire timeout now fails a checkout that has to talk to the server: one that opens a new
+  connection, runs the checkout test, or (in `AsyncPool`) cleans a returned connection. Each of
+  these is part of the timeout now.
+- The pool docs and the README say that a pool larger than the server's `--max-connections`
+  waits in the server's queue, and what each of the two timeouts covers.
+
+With neither timeout set (`connect_timeout: None` and `acquire_timeout(None)`), nothing changes. The
+default acquire timeout is 30 seconds, so a default pool now gives up on a queued connection after
+30 seconds instead of waiting forever.
+
 ## 0.1.5
 
 ### Changed

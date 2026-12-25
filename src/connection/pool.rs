@@ -2,6 +2,12 @@
 //! connection to the pool on drop; checkout waits (up to [`PoolOptions::acquire_timeout`]) when every
 //! connection is in use.
 //!
+//! The server limits how many connections it serves at once (`--max-connections`, 25 by default)
+//! and keeps any further connection waiting in its queue until one ends. A pool larger than that
+//! limit, or pools on several hosts that add up past it, can therefore wait on the server rather
+//! than on the pool. [`PoolOptions::acquire_timeout`] bounds that wait as well; keep the pool sizes
+//! within the server's limit so it does not happen.
+//!
 //! A connection comes back clean: a broken one is dropped, one left inside a transaction is rolled
 //! back (and dropped if that fails), and its session settings and `LISTEN` subscriptions are reset
 //! (see [`PoolOptions::reset_on_return`]). Connections past [`PoolOptions::idle_timeout`] or
@@ -40,7 +46,17 @@ impl PoolOptions {
         }
     }
 
-    /// The longest a checkout waits for a free connection, or `None` to wait forever.
+    /// The longest a checkout may take, or `None` to wait forever. It covers the whole checkout:
+    /// waiting for a free connection, opening a new one until the server is ready for queries
+    /// (which can mean waiting in the queue of a server at its `--max-connections` limit), and
+    /// the checkout test. Past it the checkout fails with [`Error::Pool`], gives back the place
+    /// it took and closes any connection it was opening. A zero timeout therefore fails a
+    /// checkout that has to talk to the server (open a connection, run the checkout test, or
+    /// clean a connection an `AsyncPool` got back).
+    ///
+    /// [`Config::connect_timeout`] still bounds each new connection on its own, so the shorter
+    /// of the two ends the opening of a connection: the acquire timeout with [`Error::Pool`], the
+    /// connect timeout with the connection's error.
     #[must_use]
     pub fn acquire_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.acquire_timeout = timeout;
@@ -138,9 +154,17 @@ impl Pool {
     /// Check out a connection: an idle one, or a new one while the pool is under its size, else
     /// wait for one to be returned.
     ///
+    /// The acquire timeout bounds the whole call: waiting for a free connection, opening a new
+    /// one (until the server is ready for queries) and the checkout test. A server at its
+    /// `--max-connections` limit keeps a new connection waiting in its queue, so a pool larger
+    /// than that limit can wait on the server rather than on the pool; the acquire timeout ends
+    /// that wait too. A connection that was not ready in time is closed and its place in the pool
+    /// given back.
+    ///
     /// # Errors
-    /// [`Error::Pool`] when no connection frees up within the acquire timeout; a connection error
-    /// when opening a new one fails.
+    /// [`Error::Pool`] when no connection is ready within the acquire timeout; a connection error
+    /// when opening a new one fails, or when it does not open within the config's connect
+    /// timeout, if that ends first.
     pub fn get(&self) -> Result<PooledConnection> {
         let deadline = self.options.acquire_timeout.map(|t| Instant::now() + t);
         let (lock, cvar) = &*self.state;
@@ -171,8 +195,12 @@ impl Pool {
                 let mut conn = idle.conn;
                 if self.options.test_on_checkout {
                     drop(inner);
-                    if conn.query("SELECT 1").is_err() {
+                    if !checks_out(&mut conn, deadline) {
+                        drop(conn);
                         self.release_slot();
+                        if past(deadline) {
+                            return Err(self.timed_out(CHECKING));
+                        }
                         inner = lock.lock().map_err(|_| poisoned())?;
                         continue;
                     }
@@ -183,11 +211,14 @@ impl Pool {
                     pool: self.clone(),
                 });
             }
+            if past(deadline) {
+                return Err(self.timed_out(WAITING));
+            }
             if inner.open < self.options.max_size {
                 inner.open += 1;
                 // Release the lock while connecting (network I/O) so other threads progress.
                 drop(inner);
-                return match Connection::connect_config(&self.config) {
+                return match Connection::open(&self.config, deadline) {
                     Ok(conn) => Ok(PooledConnection {
                         conn: Some(conn),
                         opened: Instant::now(),
@@ -195,7 +226,11 @@ impl Pool {
                     }),
                     Err(e) => {
                         self.release_slot();
-                        Err(e)
+                        if past(deadline) && e.is_timeout() {
+                            Err(self.timed_out(OPENING))
+                        } else {
+                            Err(e)
+                        }
                     }
                 };
             }
@@ -203,17 +238,19 @@ impl Pool {
                 None => cvar.wait(inner).map_err(|_| poisoned())?,
                 Some(deadline) => {
                     let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Err(Error::Pool(format!(
-                            "no connection became free within {:?} (pool size {})",
-                            self.options.acquire_timeout.unwrap_or_default(),
-                            self.options.max_size
-                        )));
-                    }
                     cvar.wait_timeout(inner, left).map_err(|_| poisoned())?.0
                 }
             };
         }
+    }
+
+    /// The [`Error::Pool`] for a checkout that ran out of time while at `stage`.
+    fn timed_out(&self, stage: u8) -> Error {
+        acquire_timed_out(
+            stage,
+            self.options.acquire_timeout.unwrap_or_default(),
+            self.options.max_size,
+        )
     }
 
     /// The maximum number of connections this pool will open.
@@ -302,6 +339,45 @@ fn clean_session(conn: &mut Connection, reset: bool) -> bool {
     true
 }
 
+/// What a checkout is doing: waiting for a free connection, opening a new one, or cleaning and
+/// testing an idle one.
+pub(crate) const WAITING: u8 = 0;
+pub(crate) const OPENING: u8 = 1;
+pub(crate) const CHECKING: u8 = 2;
+
+/// The [`Error::Pool`] for a checkout of a pool of `size` that ran out of its acquire timeout
+/// `limit` while at `stage`.
+pub(crate) fn acquire_timed_out(stage: u8, limit: Duration, size: usize) -> Error {
+    let what = match stage {
+        WAITING => "no connection became free",
+        OPENING => "could not open a new connection",
+        _ => "no working connection",
+    };
+    let why = if stage == OPENING {
+        ": the server did not get it ready for queries in time (a server at its connection limit \
+         keeps new connections waiting in its queue)"
+    } else {
+        ""
+    };
+    Error::Pool(format!(
+        "{what} within the acquire timeout of {limit:?} (pool size {size}){why}"
+    ))
+}
+
+/// Whether `deadline` is set and has passed.
+fn past(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
+}
+
+/// Run the checkout test, by `deadline` when there is one. `false` when the connection failed it
+/// and must be closed.
+fn checks_out(conn: &mut Connection, deadline: Option<Instant>) -> bool {
+    if conn.set_deadline(deadline).is_err() {
+        return false;
+    }
+    conn.query("SELECT 1").is_ok() && conn.set_deadline(None).is_ok()
+}
+
 fn poisoned() -> Error {
     Error::Pool("pool mutex poisoned".to_owned())
 }
@@ -343,5 +419,37 @@ impl Drop for PooledConnection {
         if let Some(conn) = self.conn.take() {
             self.pool.put_back(conn, self.opened);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_checkout_that_ran_out_of_time_says_what_it_was_doing() {
+        let limit = Duration::from_secs(2);
+        let message = |stage| match acquire_timed_out(stage, limit, 4) {
+            Error::Pool(message) => message,
+            other => panic!("expected Error::Pool, got {other:?}"),
+        };
+        assert_eq!(
+            message(WAITING),
+            "no connection became free within the acquire timeout of 2s (pool size 4)"
+        );
+        let opening = message(OPENING);
+        assert!(
+            opening.starts_with("could not open a new connection within the acquire timeout of 2s"),
+            "{opening}"
+        );
+        assert!(opening.contains("waiting in its queue"), "{opening}");
+        assert!(message(CHECKING).starts_with("no working connection"));
+    }
+
+    #[test]
+    fn a_deadline_is_past_only_once_reached() {
+        assert!(!past(None));
+        assert!(past(Some(Instant::now())));
+        assert!(!past(Some(Instant::now() + Duration::from_secs(60))));
     }
 }

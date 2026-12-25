@@ -56,6 +56,11 @@ pub struct Server {
 impl Server {
     /// A fresh server, or `None` (the test then skips) when there is no binary.
     pub fn start() -> Option<Self> {
+        Self::start_with(&[])
+    }
+
+    /// A fresh server started with `extra` flags as well, or `None` when there is no binary.
+    pub fn start_with(extra: &[&str]) -> Option<Self> {
         let Some(bin) = server_binary() else {
             eprintln!("SKIP: nusadb-server binary not found (set NUSADB_SERVER_BIN)");
             return None;
@@ -75,6 +80,7 @@ impl Server {
                     "--data-dir",
                     data_dir.to_str().unwrap(),
                 ])
+                .args(extra)
                 .env_remove("NUSADB_USER")
                 .env_remove("NUSADB_PASSWORD")
                 .stdout(std::process::Stdio::null())
